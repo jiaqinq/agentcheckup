@@ -110,6 +110,9 @@ agentcheckup audit --dry-run   # print the commands, execute nothing
 agentcheckup audit --no-spawn  # audit the config only, no tools, no conflicts
 ```
 
+To introspect a single remote endpoint without writing a config, use
+`agentcheckup scan --url https://example.com/mcp`.
+
 ## How do I use it in CI without failing on existing problems?
 
 Record a baseline, then fail only on new findings:
@@ -133,7 +136,8 @@ Names are now split into character bigrams: `读取文件` → `读取`, `取文
 
 It did not answer `tools/list` within the timeout. Common causes: a missing
 credential in the environment, a remote `url` endpoint that refused the request
-(401/403, DNS, or timeout), or a slow start.
+(401/403, DNS, or timeout), a `type: sse` endpoint (legacy HTTP+SSE is not
+supported), or a slow start.
 
 The report separates this from "clean":
 

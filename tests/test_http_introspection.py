@@ -269,3 +269,64 @@ def test_introspect_reports_a_remote_failure() -> None:
     assert tools == []
     assert failure is not None and "requires authentication" in failure
     assert partial is None
+
+
+def test_server_config_parses_transport() -> None:
+    legacy = ServerConfig.from_raw("old", {"type": "sse", "url": "https://example.test/sse"})
+    current = ServerConfig.from_raw(
+        "new", {"type": "streamable-http", "url": "https://example.test/mcp"}
+    )
+
+    assert legacy.transport == "sse"
+    assert current.transport == "streamable-http"
+
+
+def test_introspect_rejects_legacy_sse() -> None:
+    from agentcheckup.cli import _introspect
+
+    server = ServerConfig(name="old", url="https://example.test/sse", transport="sse")
+    tools, failure, partial = _introspect(server, timeout=1)
+
+    assert tools == []
+    assert failure is not None and "legacy HTTP+SSE" in failure
+    assert partial is None
+
+
+def test_dedupe_keeps_transports_apart() -> None:
+    from agentcheckup.cli import _dedupe
+
+    http = ServerConfig(name="a", url="https://example.test/mcp", transport="http")
+    sse = ServerConfig(name="b", url="https://example.test/mcp", transport="sse")
+
+    assert len(_dedupe([http, sse])) == 2
+
+
+def test_agt105_hint_names_the_url_for_a_remote_server() -> None:
+    from agentcheckup.engine import lint_audit
+
+    server = ServerConfig(name="remote", url="https://example.test/mcp")
+    report = lint_audit([server], {}, failures={"remote": "HTTP 401"})
+    finding = next(f for f in report.findings if f.rule == "AGT105")
+
+    assert "URL" in finding.hint
+
+
+def test_agt105_hint_names_the_command_for_a_stdio_server() -> None:
+    from agentcheckup.engine import lint_audit
+
+    server = ServerConfig(name="local", command="python")
+    report = lint_audit([server], {}, failures={"local": "exited"})
+    finding = next(f for f in report.findings if f.rule == "AGT105")
+
+    assert "command" in finding.hint
+
+
+def test_scan_url_reads_the_manifest(capsys) -> None:
+    from agentcheckup.cli import main
+
+    with mock_server() as (url, _state):
+        code = main(["scan", "--url", url, "--format", "json"])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code in (0, 1)
+    assert payload["tool_count"] == 2

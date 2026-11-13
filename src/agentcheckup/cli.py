@@ -133,9 +133,16 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_output_flags(audit)
 
-    scan = sub.add_parser("scan", help="Lint one tools/list manifest (file or live server).")
+    scan = sub.add_parser(
+        "scan", help="Lint one tools/list manifest (file, stdio command, or remote URL)."
+    )
     scan.add_argument("path", nargs="?", help="JSON file containing a tools array.")
     scan.add_argument("--cmd", dest="cmd", help="Spawn this stdio server and lint its live tools/list.")
+    scan.add_argument(
+        "--url",
+        dest="url",
+        help="Introspect this remote MCP endpoint over Streamable HTTP and lint its tools.",
+    )
     _add_output_flags(scan)
 
     cfg = sub.add_parser("config", help="Audit a single client config file.")
@@ -278,6 +285,7 @@ def _dedupe(servers: list[ServerConfig]) -> list[ServerConfig]:
             # Two remote entries can share a URL and still be different backends
             # (different tokens). Compare headers in-process; never render them.
             tuple(sorted(server.headers.items())),
+            server.transport,
         )
         if key in seen:
             continue
@@ -370,6 +378,11 @@ def _introspect(
     if not server.command and not server.url:
         return [], "server has neither command nor url", None
     if not server.command:
+        if server.transport in ("sse", "http+sse", "http-sse"):
+            return [], (
+                "legacy HTTP+SSE transport (type: sse) is not supported; "
+                "point the config at a Streamable HTTP endpoint"
+            ), None
         try:
             with HttpSession(server.url, timeout=timeout, headers=server.headers) as session:
                 tools = session.list_tools()
@@ -528,12 +541,16 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.command == "scan":
-            if bool(args.path) == bool(args.cmd):
-                parser.error("scan needs exactly one of: a JSON path, or --cmd")
+            if sum(1 for value in (args.path, args.cmd, args.url) if value) != 1:
+                parser.error("scan needs exactly one of: a JSON path, --cmd, or --url")
             if args.cmd:
                 with StdioSession(args.cmd) as session:
                     tools = session.list_tools()
                 report = lint_tools(tools, source=f"cmd: {args.cmd}")
+            elif args.url:
+                with HttpSession(args.url) as session:
+                    tools = session.list_tools()
+                report = lint_tools(tools, source=f"url: {args.url}")
             else:
                 path = Path(args.path)
                 report = lint_tools(load_from_file(path), source=str(path))

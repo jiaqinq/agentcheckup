@@ -9,6 +9,25 @@ new ids, and removing a rule is a breaking change.
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-11-13
+
+### Added — `scan --url`, and clearer remote failures
+
+- `agentcheckup scan --url <endpoint>` lints one remote manifest without a
+  config, matching `scan <file>` and `scan --cmd`.
+- Configs that declare `type: sse` (the deprecated HTTP+SSE transport) are now
+  reported as `AGT105` with an explicit reason instead of being sent a
+  Streamable HTTP request that fails confusingly. `http` and `streamable-http`
+  are accepted; an absent `type` still defaults to Streamable HTTP.
+- `AGT105`'s hint now names the URL and headers for a remote server, and the
+  command for a stdio one.
+- `_dedupe` includes the declared transport in server identity.
+- New [remote MCP servers](docs/remote-mcp-servers.md) page: what is read, how
+  `headers` are handled, and what is deliberately not supported (legacy SSE,
+  interactive OAuth, custom trust stores).
+
+No rule ids were added or changed. 38 rules.
+
 ## [0.10.0] - 2026-11-13
 
 ### Added — remote (URL) MCP servers are now actually checked

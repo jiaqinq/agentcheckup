@@ -114,6 +114,10 @@ class ServerConfig:
     args: list[str] = field(default_factory=list)
     env: dict[str, str] = field(default_factory=dict)
     url: str | None = None
+    #: The transport named in the config: ``http`` / ``streamable-http`` for the
+    #: current transport, ``sse`` for the deprecated HTTP+SSE one. Empty when the
+    #: config does not say, in which case Streamable HTTP is attempted.
+    transport: str = ""
     source: str | None = None
     #: Unique key for this *instance*. Two configs can both declare a server
     #: called `filesystem`; they are different instances and must not share a
@@ -168,6 +172,7 @@ class ServerConfig:
             if isinstance(raw_headers, dict)
             else {}
         )
+        transport = str(data.get("type") or data.get("transport") or "").strip().lower()
         startup = data.get("startup_timeout_sec")
         if not isinstance(startup, (int, float)) or startup <= 0:
             startup = None
@@ -177,6 +182,7 @@ class ServerConfig:
             args=[str(a) for a in args],
             env={str(k): str(v) for k, v in env.items()},
             url=data.get("url") or data.get("serverUrl"),
+            transport=transport,
             source=source,
             client=client,
             scope=scope,

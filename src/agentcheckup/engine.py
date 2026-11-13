@@ -210,6 +210,7 @@ def lint_audit(
     client_of = {server.key: server.client for server in servers}
     scope_of = {server.key: server.scope for server in servers}
     name_of = {server.key: server.name for server in servers}
+    server_of = {server.key: server for server in servers}
 
     refs: list[ToolRef] = []
     for server_name, tools in tools_by_server.items():
@@ -239,13 +240,21 @@ def lint_audit(
         )
 
     for server_name, reason in sorted(failures.items()):
+        server = server_of.get(server_name)
+        remote = bool(server and server.url and not server.command)
+        hint = (
+            "Check the URL, its headers and network reachability; unreachable "
+            "servers are unaudited."
+            if remote
+            else "Check that the command runs standalone; unreachable servers are unaudited."
+        )
         findings.append(
             Finding(
                 rule="AGT105",
                 severity=Severity.INFO,
                 message=f"Server {server_name!r} did not return a tool list: {reason}",
                 tool=server_name,
-                hint="Check that the command runs standalone; unreachable servers are unaudited.",
+                hint=hint,
             )
         )
 

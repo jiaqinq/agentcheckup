@@ -20,7 +20,7 @@ agentcheckup
 ```
 
 ```console
-agentcheckup 0.10.0  |  2 server(s)  |  4 tool(s)  |  ~442 tokens per request
+agentcheckup 0.10.1  |  2 server(s)  |  4 tool(s)  |  ~442 tokens per request
 source: 1 config(s)
 coverage: 2/2 server(s) inspected (100%), 0 unverified
 
@@ -44,7 +44,7 @@ user's machine — run `agentcheckup` yourself for your own numbers.
 | **Cross-server conflicts** | The same tool name in two servers (`AGT201`), the same name once normalised (`AGT202`), overlapping descriptions (`AGT203`), the same name in two *different clients* (`AGT204`), and the same server at two *scopes* of one client (`AGT205`). The last two are informational: neither is a collision you can fix by renaming a tool. |
 | **MCP config risks** | Unpinned `npx`/`uvx` packages, plaintext credentials, filesystem servers rooted at a volume root, shell wrapping, permission-bypass flags, prompt injection hidden in tool descriptions. |
 | **Tool-manifest overhead** | A rough token cost for the manifest your agent re-sends on every request. An estimate from the schemas, not a billed figure. |
-| **Remote servers** | `url` servers are introspected over Streamable HTTP (JSON or SSE), not skipped, so their tools take part in conflict detection. |
+| **Remote servers** | `url` servers are introspected over Streamable HTTP (JSON or SSE), not skipped, so their tools take part in conflict detection. See [remote MCP servers](docs/remote-mcp-servers.md). |
 | **CI integration** | `--format sarif`, `--fail-on`, `--min-score`, `--baseline`, and a GitHub Action. |
 
 38 rules, zero runtime dependencies, Python 3.10+.
@@ -79,6 +79,7 @@ to be.
 |---|---|
 | [Detecting MCP tool name conflicts](docs/mcp-tool-conflict-detection.md) | What a conflict is, the four rule ids, and the normalisation rules |
 | [Auditing MCP server configuration](docs/mcp-configuration-auditing.md) | Every client it finds, the config rules, and what "audit" does not mean |
+| [Remote MCP servers](docs/remote-mcp-servers.md) | Streamable HTTP, `headers`, and what is deliberately not supported |
 | [Tool manifest token cost](docs/mcp-tool-manifest-token-cost.md) | How the estimate is produced, and why it is not a bill |
 | [GitHub Action reference](docs/github-action.md) | Inputs, outputs, SARIF, auto-discovery in CI |
 | [Rule reference](docs/rules.md) | All 38 rules with the reasoning behind each |
@@ -182,6 +183,7 @@ agentcheckup --fail-on warning   # CI gate
 ```bash
 agentcheckup scan tools.json                    # {"tools": [...]}, {"result": {...}} or a log
 agentcheckup scan --cmd "python my_server.py"   # live stdio handshake
+agentcheckup scan --url https://example.com/mcp # live remote handshake
 agentcheckup config ~/.claude.json              # config rules only
 agentcheckup rules                              # list every rule
 ```
