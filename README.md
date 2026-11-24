@@ -20,7 +20,7 @@ agentcheckup
 ```
 
 ```console
-agentcheckup 0.10.1  |  2 server(s)  |  4 tool(s)  |  ~442 tokens per request
+agentcheckup 0.10.2  |  2 server(s)  |  4 tool(s)  |  ~442 tokens per request
 source: 1 config(s)
 coverage: 2/2 server(s) inspected (100%), 0 unverified
 
@@ -183,7 +183,7 @@ agentcheckup --fail-on warning   # CI gate
 ```bash
 agentcheckup scan tools.json                    # {"tools": [...]}, {"result": {...}} or a log
 agentcheckup scan --cmd "python my_server.py"   # live stdio handshake
-agentcheckup scan --url https://example.com/mcp # live remote handshake
+agentcheckup scan --url https://example.com/mcp --timeout 30 # live remote handshake
 agentcheckup config ~/.claude.json              # config rules only
 agentcheckup rules                              # list every rule
 ```

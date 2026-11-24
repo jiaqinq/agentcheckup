@@ -11,7 +11,7 @@ from . import rules as _rules
 from .engine import Report
 from .models import Finding, Severity
 
-__version__ = "0.10.1"
+__version__ = "0.10.2"
 
 SARIF_LEVEL = {
     Severity.ERROR: "error",

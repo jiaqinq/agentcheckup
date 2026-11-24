@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .discovery import ConfigLocation, discover, load_servers, resolve_scopes, take_toml_skips
 from .engine import Report, lint_audit, lint_servers, lint_tools
-from .http import HttpSession
+from .http import HttpSession, redact_url
 from .loader import LoadError, StdioSession, load_from_file, servers_from_config
 from .models import ServerConfig, Severity, Tool
 from .report import __version__, render_json, render_rule_list, render_sarif, render_text
@@ -142,6 +142,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--url",
         dest="url",
         help="Introspect this remote MCP endpoint over Streamable HTTP and lint its tools.",
+    )
+    scan.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Seconds to wait for a live --cmd or --url server. Default: 30.",
     )
     _add_output_flags(scan)
 
@@ -548,9 +554,9 @@ def main(argv: list[str] | None = None) -> int:
                     tools = session.list_tools()
                 report = lint_tools(tools, source=f"cmd: {args.cmd}")
             elif args.url:
-                with HttpSession(args.url) as session:
+                with HttpSession(args.url, timeout=args.timeout or 30.0) as session:
                     tools = session.list_tools()
-                report = lint_tools(tools, source=f"url: {args.url}")
+                report = lint_tools(tools, source=f"url: {redact_url(args.url)}")
             else:
                 path = Path(args.path)
                 report = lint_tools(load_from_file(path), source=str(path))

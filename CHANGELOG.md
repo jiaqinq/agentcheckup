@@ -9,6 +9,23 @@ new ids, and removing a rule is a breaking change.
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-11-24
+
+### Fixed — credentials in URLs, and remote handshake edge cases
+
+- Masks credentials wherever a URL is displayed: report sources (including
+  `scan --url`), failure reasons and `--dry-run` output. Query parameters whose
+  names look like tokens/keys/secrets and `user:password@host` are replaced with
+  `<redacted>`. The unmasked URL is still used for the actual request.
+- Rejects non-HTTP URL schemes with a clear reason instead of letting `urllib`
+  produce a confusing error.
+- Accepts SSE replies whose JSON-RPC `id` is a string when we sent a number.
+- `scan --url` now takes `--timeout` (default 30 seconds), like `audit`.
+- 401/403 failures now say where to put the credential (`headers`).
+- Loopback endpoints (`localhost`, `127.0.0.1`, `::1`) bypass a system HTTP
+  proxy. With a proxy configured, a local MCP server was being sent through it
+  and failed with a 502 instead of being reached directly.
+
 ## [0.10.1] - 2026-11-13
 
 ### Added — `scan --url`, and clearer remote failures

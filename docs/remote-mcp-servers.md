@@ -40,6 +40,22 @@ counted as *inspected* in the coverage line.
 `headers` is optional. Values are never printed: `--dry-run` lists header names
 only, and no report includes them.
 
+### Keep credentials out of the URL
+
+Some endpoints accept a token as a query parameter or in `user:password@host`.
+agentcheckup masks these wherever a URL is rendered — in report sources,
+`--dry-run` output and failure reasons — so a token cannot leak into a JSON or
+SARIF file you share:
+
+```
+https://example.com/mcp?token=<redacted>
+https://<redacted>@example.com/mcp
+```
+
+The raw URL is still used for the request itself; only the displayed copy is
+masked. Prefer putting credentials in `headers` anyway: they are simpler to
+rotate and never appear in a URL at all.
+
 `type` is read when the config supplies it. `http` and `streamable-http` mean the
 current transport; `sse` means the deprecated HTTP+SSE transport, which is not
 supported (see below). When `type` is absent, Streamable HTTP is attempted.
@@ -47,11 +63,12 @@ supported (see below). When `type` is absent, Streamable HTTP is attempted.
 ## Scanning one endpoint
 
 ```bash
-agentcheckup scan --url https://example.com/mcp
+agentcheckup scan --url https://example.com/mcp --timeout 30
 ```
 
 This skips config discovery and lints that one manifest. `--format json` and
-`--format sarif` work as they do for a file.
+`--format sarif` work as they do for a file. `--timeout` is optional (default 30
+seconds) and applies to the whole handshake, including pagination.
 
 ## What is not supported
 
@@ -69,7 +86,7 @@ This skips config discovery and lints that one manifest. `--format json` and
 |---|---|
 | `HTTP 401` / `HTTP 403` | The endpoint wants a credential. Add it to `headers`. |
 | `could not reach` | DNS or the connection failed. |
-| `timed out` | No reply within the deadline. Raise `--timeout` on `audit` if the server is slow. |
+| `timed out` | No reply within the deadline. Raise `--timeout` on `audit` or `scan` if the server is slow. |
 | `response was not JSON` | The URL answered, but not with MCP. Check the path. |
 | `server returned an error` | The server replied with a JSON-RPC error. |
 | `legacy HTTP+SSE` | The config says `type: sse`; use a Streamable HTTP endpoint. |
@@ -82,4 +99,5 @@ counts it that way, and its tools are not checked for conflicts.
 The only outbound requests are to the `url` values in your own config. There is
 no telemetry, no upload and no third-party API. `--no-spawn` skips remote
 requests along with stdio processes; `--dry-run` prints the URLs without
-contacting them.
+contacting them. A system HTTP proxy is honoured for remote hosts but bypassed
+for loopback addresses, so a local server is reached directly.

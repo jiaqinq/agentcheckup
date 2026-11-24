@@ -12,13 +12,74 @@ read either a JSON body or an ``text/event-stream`` body back, and echo the
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
 from .loader import PROTOCOL_VERSION, LoadError
 from .models import Tool
+
+# Names that carry a credential when they appear in a URL's query string.
+# Matching is on underscore-split parts, so ``my_api_key`` is masked but
+# ``monkey`` and ``keyboard`` are not.
+_SENSITIVE_PARTS = frozenset(
+    {"token", "secret", "password", "passwd", "pwd", "key", "auth", "sig", "credential"}
+)
+_SENSITIVE_WHOLE = frozenset(
+    {"code", "session", "sessionid", "apikey", "authorization", "signature", "credentials"}
+)
+
+
+def _is_sensitive_param(name: str) -> bool:
+    norm = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+    if not norm:
+        return False
+    return norm in _SENSITIVE_WHOLE or any(
+        part in _SENSITIVE_PARTS for part in norm.split("_")
+    )
+
+
+def _redact_query(query: str) -> str:
+    if not query:
+        return query
+    pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+    if not pairs:
+        return query
+    masked = [
+        (key, "<redacted>" if _is_sensitive_param(key) else value)
+        for key, value in pairs
+    ]
+    return urllib.parse.urlencode(masked).replace("%3C", "<").replace("%3E", ">")
+
+
+def _is_loopback(host: str) -> bool:
+    host = host.lower()
+    return host in ("localhost", "127.0.0.1", "::1", "[::1]") or host.startswith("127.")
+
+
+def redact_url(url: str) -> str:
+    """Return a display-safe copy of *url* with credentials masked.
+
+    URLs are rendered in report sources and in failure reasons, both of which
+    end up in JSON/SARIF files people paste into issues. A token in a query
+    string (or in ``user:password@host``) must not travel with them.
+    """
+    try:
+        parts = urllib.parse.urlsplit(str(url))
+    except ValueError:
+        return "<url>"
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = "<redacted>@" + netloc.rsplit("@", 1)[1]
+    fragment = parts.fragment
+    if "=" in fragment:
+        fragment = _redact_query(fragment)
+    return urllib.parse.urlunsplit(
+        (parts.scheme, netloc, parts.path, _redact_query(parts.query), fragment)
+    )
 
 
 def _client_version() -> str:
@@ -42,6 +103,19 @@ class HttpSession:
         max_pages: int = 50,
         max_tools: int = 10_000,
     ) -> None:
+        parts = urllib.parse.urlsplit(str(url))
+        scheme = parts.scheme.lower()
+        if scheme not in ("http", "https"):
+            raise LoadError(
+                f"unsupported URL scheme {scheme or '(none)'!r}; expected http or https"
+            )
+        # A local MCP server must not be sent through a system HTTP proxy: on a
+        # machine with a proxy set, that turns "could not reach" into a 502 from
+        # the proxy and hides the real failure. Remote URLs keep normal proxying.
+        if _is_loopback(parts.hostname or ""):
+            self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        else:
+            self._opener = urllib.request.build_opener()
         self.url = url
         self.timeout = timeout
         self.extra_headers = {str(k): str(v) for k, v in (headers or {}).items()}
@@ -92,30 +166,31 @@ class HttpSession:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise LoadError(
-                f"{method}: timed out after {self.timeout:g}s waiting for {self.url}"
+                f"{method}: timed out after {self.timeout:g}s waiting for {redact_url(self.url)}"
             )
         try:
-            resp = urllib.request.urlopen(req, timeout=remaining)
+            resp = self._opener.open(req, timeout=remaining)
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", "replace")[:300]
             if exc.code in (401, 403):
                 raise LoadError(
                     f"{method}: HTTP {exc.code} — the remote server requires "
-                    f"authentication (an API key or token)."
+                    f"authentication. Add an Authorization header under the "
+                    f"server's 'headers' config, or fix the one already set."
                 ) from exc
             raise LoadError(f"{method}: HTTP {exc.code} {body}") from exc
         except urllib.error.URLError as exc:
             reason = getattr(exc, "reason", exc)
             if isinstance(reason, TimeoutError) or "timed out" in str(reason):
                 raise LoadError(
-                    f"{method}: timed out after {self.timeout:g}s waiting for {self.url}"
+                    f"{method}: timed out after {self.timeout:g}s waiting for {redact_url(self.url)}"
                 ) from exc
             raise LoadError(
-                f"{method}: could not reach {self.url}: {reason}"
+                f"{method}: could not reach {redact_url(self.url)}: {reason}"
             ) from exc
         except TimeoutError as exc:
             raise LoadError(
-                f"{method}: timed out after {self.timeout:g}s waiting for {self.url}"
+                f"{method}: timed out after {self.timeout:g}s waiting for {redact_url(self.url)}"
             ) from exc
 
         # Capture the session id the server created, so later calls belong to it.
@@ -179,7 +254,10 @@ class HttpSession:
             params: dict[str, Any] = {"cursor": cursor} if cursor else {}
             reply = self._post("tools/list", params, msg_id=msg_id, deadline=deadline)
             if not isinstance(reply, dict):
-                raise LoadError("Server replied to tools/list without a result.")
+                raise LoadError(
+                    "Server did not return a JSON-RPC reply to tools/list "
+                    "(check the response body and its id)."
+                )
             result = reply.get("result") or {}
             page = result.get("tools") if isinstance(result, dict) else None
             if not isinstance(page, list):
@@ -232,6 +310,7 @@ def _parse_sse(raw: bytes, want_id: int | None) -> dict[str, Any] | None:
             continue
         if want_id is None:
             return obj
-        if obj.get("id") == want_id:
+        # Some servers echo the id as a string even though we sent a number.
+        if str(obj.get("id")) == str(want_id):
             return obj
     return None
