@@ -8,10 +8,12 @@ from pathlib import Path
 from typing import Any
 
 from . import rules as _rules
+from .conflicts import MAX_PER_GROUP
 from .engine import Report
+from .http import sanitize_text
 from .models import Finding, Severity
 
-__version__ = "0.10.2"
+__version__ = "0.11.0"
 
 SARIF_LEVEL = {
     Severity.ERROR: "error",
@@ -135,6 +137,76 @@ def _serious_lines(findings: list[Finding], verbose: bool) -> list[str]:
     return out
 
 
+def _conflict_analysis_lines(report: Report) -> list[str]:
+    """Compact status block for conflict analysis, kept separate from coverage."""
+    ca = report.conflict_analysis
+    if ca is None:
+        return []
+    if ca.status == "not_applicable":
+        return ["conflict analysis: not applicable (fewer than 2 servers returned tools)"]
+    if ca.status == "disabled":
+        reason = "--max-soft-pairs 0" if ca.soft_pair_budget == 0 else "--no-spawn"
+        return [f"conflict analysis: disabled ({reason})"]
+
+    lines = [f"conflict analysis: {ca.status}"]
+    if ca.soft_analysis_enabled:
+        lines.append(f"soft comparisons: {ca.soft_pairs_scored:,} / {ca.soft_pair_budget:,}")
+        lines.append(
+            f"soft work: {ca.soft_bucket_visits:,} bucket(s), "
+            f"{ca.soft_candidate_visits:,} candidate visit(s), "
+            f"{ca.soft_unique_candidates:,} unique candidate(s), "
+            f"{ca.soft_skipped_candidates:,} skipped, "
+            f"{ca.soft_findings_emitted:,} AGT203 finding(s) emitted"
+        )
+        if ca.soft_analysis_truncated:
+            if ca.soft_truncation_reason == "work_budget":
+                lines.append(
+                    "note: additional tool overlaps may not have been evaluated "
+                    f"(soft work budget of {ca.soft_work_budget:,} candidate checks "
+                    f"reached; soft comparison scoring budget was {ca.soft_pair_budget:,})."
+                )
+            else:
+                lines.append(
+                    "note: additional tool overlaps may not have been evaluated "
+                    f"(soft comparison scoring budget of {ca.soft_pair_budget:,} "
+                    "comparisons reached; work budget was not the cause)."
+                )
+    if ca.group_output_truncated:
+        lines.append(
+            f"conflict output: truncated ({ca.truncated_groups} group(s) exceeded "
+            f"the per-group limit of {MAX_PER_GROUP})"
+        )
+    return lines
+
+
+def _completeness_notes(report: Report) -> list[str]:
+    notes: list[str] = []
+    for reason in report.completeness_reasons:
+        if reason == "config_load_failed":
+            notes.append(f"{report.configs_failed} config file(s) failed to load or had invalid structure")
+        elif reason == "no_servers_verified":
+            notes.append(f"no servers were verified ({report.servers_inspected}/{report.server_count})")
+        elif reason == "partial_server_coverage":
+            notes.append(
+                f"only {report.servers_inspected}/{report.server_count} servers verified "
+                "(limited coverage)"
+            )
+        elif reason == "partial_tool_lists":
+            notes.append(f"{report.servers_partial} server(s) returned partial tool lists")
+        elif reason == "conflict_analysis_disabled":
+            notes.append("conflict analysis disabled")
+        elif reason == "conflict_analysis_partial":
+            ca = report.conflict_analysis
+            detail = ""
+            if ca is not None and ca.soft_analysis_truncated:
+                detail = (
+                    "work budget reached" if ca.soft_truncation_reason == "work_budget"
+                    else "scoring budget reached"
+                )
+            notes.append(f"conflict analysis partial{f' ({detail})' if detail else ''}")
+    return notes
+
+
 def render_text(report: Report, verbose: bool = False) -> str:
     lines: list[str] = []
     if report.kind == "audit":
@@ -164,17 +236,69 @@ def render_text(report: Report, verbose: bool = False) -> str:
             f"inspected ({report.coverage:.0%}), {detail}"
         )
 
+    if report.kind == "audit" and report.configs_requested:
+        lines.append(
+            f"configs: {report.configs_loaded}/{report.configs_requested} config(s) "
+            f"loaded ({report.configs_failed} failed)"
+        )
+
+    lines.extend(_conflict_analysis_lines(report))
+
+    if report.configs_failed > 0:
+        lines.append("config errors (not hidden by baseline):")
+        for diag in report.config_diagnostics:
+            if diag.get("ok"):
+                continue
+            label = diag.get("label", "")
+            dpath = diag.get("path", "")
+            lines.append(
+                f"    {diag.get('status', 'error')}: {label} ({dpath}) — "
+                f"{sanitize_text(str(diag.get('detail', '')))}"
+            )
+
     counts = report.counts()
     summary = "  ".join(f"{counts[s.value]} {s.value}" for s in Severity if counts[s.value])
     lines.append("")
+    grade_label = f"{report.grade} (provisional)" if report.provisional else report.grade
     lines.append(
-        f"  Grade {report.grade:<2}   Score {report.score:>3}/100   "
+        f"  Grade {grade_label:<2}   Score {report.score:>3}/100   "
         f"{summary if summary else 'clean'}"
     )
+    notes = _completeness_notes(report)
+    if report.provisional:
+        lines.append(
+            "  Result: INCOMPLETE — limited coverage or partial analysis; "
+            "score and grade above are provisional, not a final pass."
+        )
+        if notes:
+            lines.append("  Why: " + "; ".join(notes) + ".")
+    elif report.kind == "audit" and report.conflict_analysis is not None and report.conflict_analysis.status == "not_applicable":
+        lines.append(
+            "  Result: limited scope — cross-server conflict analysis not applicable "
+            "(fewer than 2 servers returned tools)."
+        )
     lines.append("")
 
     if not report.findings:
-        lines.append("  No findings. Ship it.")
+        if report.kind != "audit":
+            lines.append("  No findings. Ship it.")
+        elif report.suppressed:
+            suffix = (
+                "Coverage and analysis completed, but baseline previously recorded findings."
+                if report.analysis_complete
+                else "Analysis is still incomplete — baseline does not verify unchecked items."
+            )
+            lines.append(f"  No new findings after baseline ({report.suppressed} known finding(s) withheld). {suffix}")
+        elif (
+            report.analysis_complete
+            and report.conflict_analysis is not None
+            and report.conflict_analysis.status == "complete"
+        ):
+            lines.append("  No findings. Ship it.")
+        elif report.conflict_analysis is not None and report.conflict_analysis.status == "not_applicable" and not notes:
+            lines.append("  No issues found, but cross-server conflict analysis was not applicable (fewer than 2 servers).")
+        else:
+            lines.append("  No issues detected in the checks that ran; this is not a complete clean pass.")
         return "\n".join(lines)
 
     ordered = report.sorted_findings()
@@ -226,9 +350,18 @@ def render_json(report: Report) -> str:
         "estimated_tokens": report.tokens,
         "score": report.score,
         "grade": report.grade,
+        "provisional": report.provisional,
+        "analysis_complete": report.analysis_complete,
+        "completeness_reasons": report.completeness_reasons,
+        "configs_requested": report.configs_requested,
+        "configs_loaded": report.configs_loaded,
+        "configs_failed": report.configs_failed,
+        "config_diagnostics": report.config_diagnostics,
         "counts": report.counts(),
         "findings": [f.as_dict() for f in report.sorted_findings()],
     }
+    if report.conflict_analysis is not None:
+        payload["conflict_analysis"] = report.conflict_analysis.as_dict()
     return json.dumps(payload, indent=2, ensure_ascii=False)
 
 
@@ -313,6 +446,18 @@ def render_sarif(report: Report) -> str:
             }
         ],
     }
+    properties: dict[str, Any] = {
+        "analysisComplete": report.analysis_complete,
+        "provisional": report.provisional,
+        "configsRequested": report.configs_requested,
+        "configsLoaded": report.configs_loaded,
+        "configsFailed": report.configs_failed,
+    }
+    if report.config_diagnostics:
+        properties["configDiagnostics"] = report.config_diagnostics
+    if report.conflict_analysis is not None:
+        properties["conflictAnalysis"] = report.conflict_analysis.as_dict()
+    payload["runs"][0]["properties"] = properties
     return json.dumps(payload, indent=2, ensure_ascii=False)
 
 

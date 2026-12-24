@@ -49,8 +49,15 @@ SARIF file you share:
 
 ```
 https://example.com/mcp?token=<redacted>
+https://example.com/mcp?accessToken=<redacted>&refreshToken=<redacted>
 https://<redacted>@example.com/mcp
 ```
+
+Parameter names are matched case-insensitively with camelCase, PascalCase and
+acronym boundaries understood (`accessToken`, `apiKey`, `APIKey`, `clientSecret`,
+`privateKey`, `access-token`, URL-encoded names, repeated parameters, and the same
+rules inside fragments). Non-sensitive names such as `monkey`, `keyboard`,
+`keyframe`, `tokenization`, `page`, `limit`, `offset` and `model` stay readable.
 
 The raw URL is still used for the request itself; only the displayed copy is
 masked. Prefer putting credentials in `headers` anyway: they are simpler to

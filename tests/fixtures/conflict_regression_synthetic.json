@@ -1,0 +1,332 @@
+[
+  {
+    "id": "sc01",
+    "synthetic": true,
+    "category": "cross_client_context",
+    "a": {"server": "srv_a", "name": "read_document", "description": "Read a document from the workspace and return its contents.", "client": "Codex CLI"},
+    "b": {"server": "srv_b", "name": "fetch_document", "description": "Read a document from the workspace and return its contents.", "client": "Cursor"},
+    "conflict": false,
+    "why": "Cross-client soft overlap: separate clients never load each other's tools."
+  },
+  {
+    "id": "sc02",
+    "synthetic": true,
+    "category": "cross_client_context",
+    "a": {"server": "srv_a", "name": "read_file", "description": "Read a file and return its contents.", "client": "Codex CLI"},
+    "b": {"server": "srv_b", "name": "read_file", "description": "Read a file and return its contents.", "client": "Cursor"},
+    "conflict": false,
+    "why": "Cross-client identical name: informational AGT204 only, not a runtime collision."
+  },
+  {
+    "id": "sc03",
+    "synthetic": true,
+    "category": "cross_client_context",
+    "a": {"server": "srv_a", "name": "readFiles", "description": "List files under a path.", "client": "Cursor"},
+    "b": {"server": "srv_b", "name": "read_files", "description": "List files under a path.", "client": "Claude Code"},
+    "conflict": false,
+    "why": "Cross-client normalised name clash: AGT204 info, never loaded together."
+  },
+  {
+    "id": "sc04",
+    "synthetic": true,
+    "category": "cross_client_context",
+    "a": {"server": "fs_user", "name": "read_file", "description": "Read a file from disk.", "client": "Cursor", "scope": "user", "server_name": "filesystem"},
+    "b": {"server": "fs_proj", "name": "read_file", "description": "Read a file from disk.", "client": "Cursor", "scope": "project", "server_name": "filesystem"},
+    "conflict": false,
+    "why": "Same server at two scopes is AGT205 scope semantics, not a tool-level AGT201."
+  },
+  {
+    "id": "sc05",
+    "synthetic": true,
+    "category": "cross_client_context",
+    "a": {"server": "srv_a", "name": "read_file", "description": "Read a file from disk.", "client": "Cursor", "scope": "user", "server_name": "alpha"},
+    "b": {"server": "srv_b", "name": "read_file", "description": "Read a file from disk.", "client": "Cursor", "scope": "project", "server_name": "beta"},
+    "conflict": true,
+    "why": "Different server names at different scopes of one client both load and collide."
+  },
+  {
+    "id": "sc06",
+    "synthetic": true,
+    "category": "cross_client_context",
+    "a": {"server": "srv_a", "name": "read_document", "description": "Read a document from the workspace and return its contents.", "client": "Codex CLI"},
+    "b": {"server": "srv_b", "name": "fetch_document", "description": "Read a document from the workspace and return its contents.", "client": ""},
+    "conflict": true,
+    "why": "Unknown client is conservative: cannot assume a different client, so soft overlap remains flagged."
+  },
+
+  {
+    "id": "s01",
+    "synthetic": true,
+    "category": "pairwise_soft",
+    "a": {"server": "docs1", "name": "read_document", "description": "Read a document from the workspace and return its contents."},
+    "b": {"server": "docs2", "name": "fetch_document", "description": "Read a document from the workspace and return its contents."},
+    "conflict": true,
+    "why": "Different verbs, same object, near-identical descriptions on one agent's list."
+  },
+  {
+    "id": "s02",
+    "synthetic": true,
+    "category": "pairwise_soft",
+    "a": {"server": "wiki", "name": "search_articles", "description": "Search knowledge base articles by keyword and return matching titles and snippets."},
+    "b": {"server": "kb", "name": "find_articles", "description": "Search knowledge base articles by keyword and return matching titles and summaries."},
+    "conflict": true,
+    "why": "High description overlap on the same object."
+  },
+  {
+    "id": "s03",
+    "synthetic": true,
+    "category": "pairwise_soft",
+    "a": {"server": "local_fs", "name": "read_file", "description": "Read a file from the local filesystem and return its UTF-8 text content."},
+    "b": {"server": "remote_fs", "name": "get_file", "description": "Read a file from the local filesystem and return its text content."},
+    "conflict": true,
+    "why": "read/get aliases for the same file operation."
+  },
+  {
+    "id": "s04",
+    "synthetic": true,
+    "category": "pairwise_soft",
+    "a": {"server": "crm1", "name": "lookup_customer", "description": "Look up a customer record by email address and return their profile details."},
+    "b": {"server": "crm2", "name": "find_customer", "description": "Look up a customer record by email address and return their profile details."},
+    "conflict": true,
+    "why": "Near-duplicate customer lookup tools from two servers."
+  },
+  {
+    "id": "s05",
+    "synthetic": true,
+    "category": "pairwise_soft",
+    "a": {"server": "gh", "name": "list_repositories", "description": "List GitHub repositories belonging to an organisation with pagination support."},
+    "b": {"server": "gl", "name": "list_repos", "description": "List repositories belonging to an organisation with pagination."},
+    "conflict": true,
+    "why": "Abbreviated repo/repositories variant with near-identical behaviour."
+  },
+  {
+    "id": "s06",
+    "synthetic": true,
+    "category": "pairwise_soft",
+    "a": {"server": "db1", "name": "query_table", "description": "Run a SQL SELECT query against the specified table and return rows as JSON."},
+    "b": {"server": "db2", "name": "select_table", "description": "Run a SQL SELECT query on the specified table and return matching rows as JSON."},
+    "conflict": true,
+    "why": "Same read-only SQL query capability under different verb names."
+  },
+
+  {
+    "id": "s07",
+    "synthetic": true,
+    "category": "pairwise_soft",
+    "a": {"server": "gh", "name": "search_repositories", "description": "Search GitHub repositories by name and topic."},
+    "b": {"server": "docs", "name": "search_documents", "description": "Search workspace documents by title and body text."},
+    "conflict": false,
+    "why": "Shared verb search, different object (repositories vs documents)."
+  },
+  {
+    "id": "s08",
+    "synthetic": true,
+    "category": "pairwise_soft",
+    "a": {"server": "fs", "name": "read_file", "description": "Read bytes from a file on disk."},
+    "b": {"server": "sql", "name": "read_database", "description": "Read tables from a PostgreSQL database connection."},
+    "conflict": false,
+    "why": "Shared verb read, different storage object."
+  },
+  {
+    "id": "s09",
+    "synthetic": true,
+    "category": "pairwise_soft",
+    "a": {"server": "crm", "name": "get_customer", "description": "Get customer details by customer id."},
+    "b": {"server": "wx", "name": "get_weather", "description": "Get current weather forecast for a city."},
+    "conflict": false,
+    "why": "Shared verb get, unrelated objects."
+  },
+  {
+    "id": "s10",
+    "synthetic": true,
+    "category": "pairwise_soft",
+    "a": {"server": "jira", "name": "create_issue", "description": "Create a new issue in a project with a summary, description and labels."},
+    "b": {"server": "jira2", "name": "delete_issue", "description": "Delete an existing issue permanently by its issue key."},
+    "conflict": false,
+    "why": "Opposite operations (create vs delete) with distinct effects."
+  },
+  {
+    "id": "s11",
+    "synthetic": true,
+    "category": "pairwise_soft",
+    "a": {"server": "mail1", "name": "lookup_contact", "description": "Find an email contact by name in the address book."},
+    "b": {"server": "iam", "name": "lookup_user", "description": "Find an IAM user account by username in the identity provider."},
+    "conflict": false,
+    "why": "Contact address book vs IAM user account."
+  },
+  {
+    "id": "s12",
+    "synthetic": true,
+    "category": "pairwise_soft",
+    "a": {"server": "fs_a", "name": "read_document", "description": "Read a document from the workspace and return its contents."},
+    "b": {"server": "fs_b", "name": "read_document_summary", "description": "Summarise a document and return a short abstract of its main points."},
+    "conflict": false,
+    "why": "Full text vs summary: different return artefacts despite shared words."
+  },
+
+  {
+    "id": "s13",
+    "synthetic": true,
+    "category": "normalised_and_exact",
+    "a": {"server": "a", "name": "read_file", "description": "Read a file."},
+    "b": {"server": "b", "name": "read_file", "description": "Read a file."},
+    "conflict": true,
+    "why": "Byte-identical name on two servers of one client (AGT201)."
+  },
+  {
+    "id": "s14",
+    "synthetic": true,
+    "category": "normalised_and_exact",
+    "a": {"server": "a", "name": "readFile", "description": "Read a file."},
+    "b": {"server": "b", "name": "read_file", "description": "Read a file."},
+    "conflict": true,
+    "why": "camelCase vs snake_case normalise to the same tokens (AGT202)."
+  },
+  {
+    "id": "s15",
+    "synthetic": true,
+    "category": "normalised_and_exact",
+    "a": {"server": "a", "name": "read_files", "description": "Read files."},
+    "b": {"server": "b", "name": "read_file", "description": "Read a file."},
+    "conflict": true,
+    "why": "Plural variant normalises identically (AGT202)."
+  },
+  {
+    "id": "s16",
+    "synthetic": true,
+    "category": "normalised_and_exact",
+    "a": {"server": "a", "name": "createUser", "description": "Create a user."},
+    "b": {"server": "b", "name": "Create_User", "description": "Create a user."},
+    "conflict": true,
+    "why": "PascalCase vs mixed-case underscore normalise identically (AGT202)."
+  },
+  {
+    "id": "s17",
+    "synthetic": true,
+    "category": "normalised_and_exact",
+    "a": {"server": "a", "name": "list_items", "description": "List items."},
+    "b": {"server": "b", "name": "list_item", "description": "List items."},
+    "conflict": true,
+    "why": "Plural/singular list_items vs list_item normalise identically."
+  },
+
+  {
+    "id": "s18",
+    "synthetic": true,
+    "category": "short_names",
+    "a": {"server": "a", "name": "a", "description": "First utility."},
+    "b": {"server": "b", "name": "b", "description": "Second utility."},
+    "conflict": false,
+    "why": "Different single-letter names have empty normalised tokens but are not the same name."
+  },
+  {
+    "id": "s19",
+    "synthetic": true,
+    "category": "short_names",
+    "a": {"server": "a", "name": "x", "description": "Utility x."},
+    "b": {"server": "b", "name": "y", "description": "Utility y."},
+    "conflict": false,
+    "why": "Distinct single-letter names must not collide on empty signature."
+  },
+  {
+    "id": "s20",
+    "synthetic": true,
+    "category": "short_names",
+    "a": {"server": "a", "name": "1", "description": "Numeric alias one."},
+    "b": {"server": "b", "name": "2", "description": "Numeric alias two."},
+    "conflict": false,
+    "why": "Distinct single-digit names must not collide."
+  },
+  {
+    "id": "s21",
+    "synthetic": true,
+    "category": "short_names",
+    "a": {"server": "a", "name": "_", "description": "Underscore alias."},
+    "b": {"server": "b", "name": "-", "description": "Dash alias."},
+    "conflict": false,
+    "why": "Punctuation-only names have no tokens and are not identical."
+  },
+  {
+    "id": "s22",
+    "synthetic": true,
+    "category": "short_names",
+    "a": {"server": "a", "name": "中", "description": "读取数据。"},
+    "b": {"server": "b", "name": "文", "description": "写入文件。"},
+    "conflict": false,
+    "why": "Different single CJK characters are distinct names."
+  },
+  {
+    "id": "s23",
+    "synthetic": true,
+    "category": "short_names",
+    "a": {"server": "a", "name": "a", "description": "Alias a."},
+    "b": {"server": "b", "name": "a", "description": "Alias a."},
+    "conflict": true,
+    "why": "Byte-identical single-character names on two servers still collide (AGT201)."
+  },
+
+  {
+    "id": "s24",
+    "synthetic": true,
+    "category": "cjk_and_mixed",
+    "a": {"server": "文件服务", "name": "读取文件", "description": "读取指定路径的文件内容并返回文本"},
+    "b": {"server": "文档服务", "name": "读取文档", "description": "读取指定路径的文件内容并返回字符串"},
+    "conflict": true,
+    "why": "Chinese near-duplicate file readers with overlapping bigrams and descriptions."
+  },
+  {
+    "id": "s25",
+    "synthetic": true,
+    "category": "cjk_and_mixed",
+    "a": {"server": "订单服务A", "name": "查询订单", "description": "根据订单号查询订单详情并返回状态"},
+    "b": {"server": "订单服务B", "name": "删除订单", "description": "根据订单号永久删除订单记录"},
+    "conflict": false,
+    "why": "Same object (order) but opposite read vs delete semantics and differing descriptions."
+  },
+  {
+    "id": "s26",
+    "synthetic": true,
+    "category": "cjk_and_mixed",
+    "a": {"server": "fs_a", "name": "读取文件", "description": "读取指定路径的文件内容并返回文本"},
+    "b": {"server": "fs_b", "name": "下载文件", "description": "从远端服务器下载文件到本地目录"},
+    "conflict": false,
+    "why": "Local read vs remote download are different operations despite shared 文件 bigram."
+  },
+  {
+    "id": "s27",
+    "synthetic": true,
+    "category": "cjk_and_mixed",
+    "a": {"server": "m1", "name": "read文件", "description": "Read a file from the workspace and return text."},
+    "b": {"server": "m2", "name": "fetch文件", "description": "Read a file from the workspace and return text."},
+    "conflict": true,
+    "why": "Mixed Latin/CJK near-duplicates sharing 文件 and description overlap."
+  },
+  {
+    "id": "s28",
+    "synthetic": true,
+    "category": "cjk_and_mixed",
+    "a": {"server": "m1", "name": "read_file中文", "description": "Read local files from disk."},
+    "b": {"server": "m2", "name": "send_message消息", "description": "Send a chat message to a channel."},
+    "conflict": false,
+    "why": "Unrelated mixed-language tools sharing no object token."
+  },
+
+  {
+    "id": "s29",
+    "synthetic": true,
+    "category": "high_frequency_and_hard",
+    "a": {"server": "g1", "name": "read_config", "description": "Read configuration settings from a file."},
+    "b": {"server": "g2", "name": "write_config", "description": "Write configuration settings to a file."},
+    "conflict": false,
+    "why": "Common config pair with opposite verbs; descriptions overlap but action differs."
+  },
+  {
+    "id": "s30",
+    "synthetic": true,
+    "category": "high_frequency_and_hard",
+    "a": {"server": "g1", "name": "get_status", "description": "Get status of a resource."},
+    "b": {"server": "g2", "name": "get_statuses", "description": "Get status of resources."},
+    "conflict": true,
+    "why": "Plural variant normalises to the same tokens (AGT202)."
+  }
+]

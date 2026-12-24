@@ -122,6 +122,7 @@ class StdioSession:
         env: dict[str, str] | None = None,
         max_pages: int = 50,
         max_tools: int = 10_000,
+        cwd: str | None = None,
     ) -> None:
         """``command`` may be a shell string or an argv list.
 
@@ -131,6 +132,7 @@ class StdioSession:
         self.command = command
         self.timeout = timeout
         self.env = env
+        self.cwd = cwd
         self.max_pages = max_pages
         self.max_tools = max_tools
         self._label = command if isinstance(command, str) else " ".join(command)
@@ -166,6 +168,7 @@ class StdioSession:
                 bufsize=1,
                 creationflags=creationflags,
                 env=child_env,
+                cwd=self.cwd,
             )
         except OSError as exc:
             raise LoadError(f"Could not start {self._label!r}: {exc}") from exc

@@ -69,6 +69,13 @@ def test_emitted_severity_matches_the_registry(rule):
             emitted.add(match.group(1))
 
     if not emitted:
+        if rule.id in ("AGT201", "AGT202", "AGT203", "AGT204"):
+            # Conflict rules pass severity through _RULE_SEVERITY by design.
+            # Assert the runtime severity instead of skipping the check.
+            assert _runtime_severities_for(rule.id) == {rule.severity}, (
+                f"{rule.id} runtime severities disagree with registry {rule.severity}"
+            )
+            return
         pytest.skip("severity is passed indirectly for this rule")
 
     expected = rule.severity.name
@@ -95,6 +102,41 @@ def _conflict_ref(server: str, name: str, description: str, client: str = ""):
         }
     )
     return ToolRef(server=server, tool=tool, client=client)
+
+
+def _runtime_severities_for(rule_id: str) -> set:
+    from agentcheckup.conflicts import detect_conflicts
+
+    cases = {
+        "AGT201": (
+            _conflict_ref("a", "read_file", "Read a file and return its contents."),
+            _conflict_ref("b", "read_file", "Read a file from a revision."),
+        ),
+        "AGT202": (
+            _conflict_ref("a", "readFiles", "Read a file and return its contents."),
+            _conflict_ref("b", "read_files", "Read a file from a revision."),
+        ),
+        "AGT203": (
+            _conflict_ref(
+                "a",
+                "search_public",
+                "Search public repositories by keyword and return matching repository names.",
+            ),
+            _conflict_ref(
+                "b",
+                "search_private",
+                "Search private repositories by keyword and return matching repository names.",
+            ),
+        ),
+        "AGT204": (
+            _conflict_ref("a", "read_file", "Read a file.", client="Cursor"),
+            _conflict_ref("b", "read_file", "Read a file from git.", client="Codex CLI"),
+        ),
+    }
+    a, b = cases[rule_id]
+    found = [c for c in detect_conflicts([a, b]) if c.rule == rule_id]
+    assert found, f"{rule_id} did not fire for its runtime severity check"
+    return {c.severity for c in found}
 
 
 def test_conflict_rules_emit_their_registered_severity():

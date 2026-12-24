@@ -214,6 +214,17 @@ Flagged separately from AGT201 because the risk is different: the tools are
 distinct per the spec, but clients disagree about case folding and separators, so
 the same call may reach either one. Rename one so the *name alone* disambiguates.
 
+Two guards apply:
+
+- **Exact spellings belong to AGT201 only.** Two tools with the byte-identical
+  raw name never produce AGT202 — even when the AGT201 group hit its per-group
+  output cap, the remaining pairs do not resurface as AGT202.
+- **Empty signatures never collide.** Latin tokens of length 1 are dropped by
+  `name_tokens`, so names like `a` vs `b`, `1` vs `2` or `_` vs `-` produce an
+  empty signature. An empty signature never groups names together. CJK
+  single-character tokens are kept whole (`中` and `文` differ, so they do not
+  collide; two servers exposing the identical `中` are AGT201).
+
 ### AGT204 · info · Same tool name in two different clients
 `filesystem` in Cursor and `filesystem` in Codex are the same name in two configs
 that are never loaded together. That is not an unreachable duplicate, so it is
@@ -224,6 +235,14 @@ It matters only if you run a proxy that merges several clients into one tool lis
 
 When the client is unknown, the strict answer (`AGT201`) is used instead: better
 to warn twice than to downgrade a real collision.
+
+**Shared physical servers.** One launch spec declared by several clients is one
+physical server with several owners: it is probed once and keeps every client
+label. Whether a pair is `AGT204` or `AGT201` depends on whether the two owner sets
+intersect — `{Codex CLI, Cursor}` versus `{Cursor}` meet in Cursor and are a real
+collision (`AGT201`), while `{Codex CLI}` versus `{Cursor}` are disjoint and stay
+`AGT204`. A physical server never conflicts with itself, and the answer is
+independent of config read order.
 
 ### AGT205 · info · Same server name at two scopes of one client
 A client with both a user-level and a project-level config can define `filesystem`
@@ -245,9 +264,112 @@ project scope are two different servers; both load, and a shared tool name
 between them is a real collision.
 
 ### AGT203 · warning · Two servers expose overlapping tools
-The soft case: different names, but descriptions that overlap ≥ 65% and a shared
-head noun. Selection becomes a coin flip that presents as model flakiness.
+The soft case: two tools on different servers whose names and descriptions may
+make tool selection ambiguous. A pair is flagged only when:
 
-The shared-noun requirement is deliberate. Without it, `search_repositories` and
-`search_documents` get flagged for both containing the word "search", and a
-report full of noise is worse than no report at all.
+1. both names share at least one normalised name token, and
+2. either `desc_sim >= 0.65` or `blended = 0.45 * name_sim + 0.55 * desc_sim >= 0.55`.
+
+Notes on the semantics:
+
+- **Shared token, not strict head noun.** The internal check tests for any shared
+  name token; `read_file` and `write_file` do share `file`, which is why
+  description overlap is still required on top.
+- **Same client only (or unknown client).** Since 0.11.0 a pair from two
+  *different known clients* (e.g. Codex CLI and Cursor) is never scored for
+  AGT203, because those two tools never appear in one model's tool list.
+  Cross-client exact/normalised names stay AGT204 (info). If either client label
+  is unknown, the conservative behaviour is kept and the pair is still scored.
+- **Pairs already handled elsewhere are not re-scored.** Pairs with the same raw
+  name (AGT201), the same non-empty normalised signature (AGT202), the same
+  server instance, or shadowed scopes of the same server name (AGT205) are
+  excluded before soft scoring.
+- It is a lexical heuristic. It does not predict what a model will pick; the
+  message describes a risk of ambiguous selection rather than a certain outcome.
+
+## Budgets, per-group limits and analysis completeness (0.11.0+)
+
+Three things are reported independently:
+
+1. **Server coverage** (`coverage`, `servers_inspected`, `servers_unverified`,
+   `servers_partial`, `AGT105`): did each configured server return its tool list?
+2. **Conflict analysis status** (`conflict_analysis.status`): did the algorithm
+   finish within its limits on the tools it got?
+3. **Baseline suppression** (`suppressed`): baseline only withholds *findings* by
+   fingerprint. It never hides server coverage or `conflict_analysis`.
+
+### Per-group output limit
+
+`MAX_PER_GROUP` is **200 per rule per group** (AGT201 and AGT204 each have their
+own 200 allowance in an exact-name group; AGT202 and AGT204 each have their own
+in a normalised group). One group hitting 200 does not affect any other group,
+and cross-client INFO never starves same-client ERRORs. Emissions are counted by
+unique findings actually emitted — deduplicated or skipped pairs do not consume
+a slot. Truncation is reported via peek-one-ahead: a group with *exactly* 200
+findings and nothing more is **not** marked truncated. When a group is truncated,
+`conflict_analysis.group_output_truncated` is `true` and `truncated_groups` counts
+how many groups were cut (we report the flag/count of truncated groups, not an
+expensive exact count of omitted pairs).
+
+### Soft comparison budget (`max_pairs` / `--max-soft-pairs N`)
+
+`max_pairs` (default 60,000) limits **actual soft similarity scorings** — not
+candidate tuples generated, not invalid candidates skipped. Consequently:
+
+- `max_pairs=0` performs **zero** soft scorings while still running AGT201/AGT202
+  (and cross-client AGT204). `soft_analysis_enabled` is `false`.
+- Negative budgets raise `ValueError` in Python (`detect_conflicts`,
+  `analyze_conflicts`) and are rejected as a usage error (exit code 2) on the CLI.
+- Pairs from different known clients, on the same server, or belonging to
+  phases 1/2 never consume the soft budget — cross-client and same-server pairs
+  are excluded structurally by `(client, server)` postings buckets.
+- A separate **candidate work budget**
+  `max(8 * max_pairs, 4096)` bounds how many distinct candidate index pairs are
+  inspected in total (including ones skipped before scoring). This bounds CPU and
+  the size of the `seen` set. If the work budget is reached before candidates run
+  out, `soft_analysis_truncated` is set to `true`.
+- Exact and normalised conflicts are never affected by `max_pairs`.
+
+### `status` values
+
+| `status` | Meaning |
+|---|---|
+| `complete` | Soft analysis enabled, soft budget not exhausted with candidates remaining, no group truncated. |
+| `partial` | Soft analysis truncated (scoring or work budget) or at least one group output was truncated. |
+| `disabled` | Soft analysis not run: `--no-spawn` (no tools inspected at all) or `--max-soft-pairs 0` without other truncation. |
+| `not_applicable` | Fewer than 2 servers supplied tools, so there are no cross-server pairs to compare (server failures themselves are in coverage/AGT105). |
+
+Completeness state never fabricates a finding, never changes the score, and never
+changes default exit codes.
+
+### Strict CI gate: `--require-complete`
+
+Off by default. When passed to `audit` (also works via the GitHub Action `args`
+input), it exits with code **1** (`EXIT_FINDINGS`, no new exit code) if:
+
+- any configured server was unverified or returned a partial tool list, or
+- `conflict_analysis.status` is `partial` or `disabled`.
+
+`not_applicable` passes when every configured server was inspected (for example,
+auditing a single server that answered). `--require-complete` is incompatible
+with `--no-spawn` or `--dry-run`: that combination is a usage error (exit code 2).
+When `--require-complete` triggers, it fails even if `--fail-on never` is set,
+and it never hides findings in `--format json` or SARIF.
+
+### Determinism and baseline compatibility
+
+Within a run, refs are canonically ordered and token ties are broken by token
+string, so the same multiset of `ToolRef`s under the same `max_pairs` produces
+the same findings, order and pair orientation regardless of input list order or
+`PYTHONHASHSEED` (verified with subprocess tests across seeds 0, 1, 42, 12345).
+If you pass *different* tool lists (for example because a server changed), or
+change `--max-soft-pairs`, results can of course differ.
+
+**Baseline migration note:** `Finding.fingerprint` itself is unchanged
+(`sha256(rule|tool|where|message)[:16]`). Two intentional bug fixes change the
+fingerprint of *some existing conflict findings*: (a) conflict pairs are now
+oriented in canonical order so `A <-> B` and `B <-> A` cannot produce different
+fingerprints for the same pair, and (b) AGT203 message wording no longer claims
+random choice. Non-conflict fingerprints and unaffected conflict fingerprints
+are unchanged. After upgrading to 0.11.0, refresh baselines once with
+`--write-baseline` (review the diff first).

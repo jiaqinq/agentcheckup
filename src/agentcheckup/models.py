@@ -143,10 +143,42 @@ class ServerConfig:
     #: Codex's ``startup_timeout_sec``. Used as this server's deadline when the
     #: caller did not pass an explicit --timeout.
     startup_timeout: float | None = None
+    #: Optional working directory for a stdio server (affects what it launches).
+    cwd: str | None = None
+    #: All known client labels that own this physical server after merging
+    #: identical launch specs (e.g. ``{"Codex CLI", "Cursor"}``). Empty when only
+    #: ``client`` is set or when ownership is unknown.
+    clients: frozenset[str] = frozenset()
 
     @property
     def key(self) -> str:
         return self.instance or self.name
+
+    @property
+    def client_set(self) -> frozenset[str]:
+        """Known clients this server belongs to; empty means unknown ownership."""
+        if self.clients:
+            return frozenset(self.clients)
+        return frozenset({self.client}) if self.client else frozenset()
+
+    @property
+    def launch_identity(self) -> tuple:
+        """Exact, case-sensitive physical launch/connection identity.
+
+        Compared in-process only (never rendered). ``args`` and ``url`` are NOT
+        lowercased: URL paths, query values and command arguments are
+        case-sensitive on many servers and filesystems.
+        """
+        return (
+            self.command or "",
+            tuple(self.args),
+            self.url or "",
+            tuple(sorted(self.env.items())),
+            tuple(sorted(self.headers.items())),
+            self.transport,
+            self.cwd or "",
+            tuple(sorted(self.env_passthrough)),
+        )
 
     @classmethod
     def from_raw(
@@ -157,38 +189,76 @@ class ServerConfig:
         client: str = "",
         scope: str = "",
     ) -> ServerConfig:
-        args = data.get("args") or []
-        if not isinstance(args, list):
-            args = [str(args)]
-        env = data.get("env") or {}
-        if not isinstance(env, dict):
-            env = {}
-        env_vars = data.get("env_vars") or []
-        if not isinstance(env_vars, list):
-            env_vars = []
-        raw_headers = data.get("headers") or {}
+        args_raw = data.get("args")
+        # Only well-typed values are kept here; structure validation in
+        # discovery.load_config diagnoses malformed configs before this point,
+        # and direct callers get safe empty defaults instead of crashing later
+        # in launch-identity hashing.
+        args = (
+            [a for a in args_raw if isinstance(a, str)]
+            if isinstance(args_raw, list)
+            else []
+        )
+        env_raw = data.get("env")
+        env = (
+            {
+                str(k): str(v)
+                for k, v in env_raw.items()
+                if isinstance(v, (str, int, float, bool))
+            }
+            if isinstance(env_raw, dict)
+            else {}
+        )
+        env_vars_raw = data.get("env_vars")
+        env_vars = (
+            [name for name in env_vars_raw if isinstance(name, str) and name.strip()]
+            if isinstance(env_vars_raw, list)
+            else []
+        )
+        raw_headers = data.get("headers")
         headers = (
-            {str(k): str(v) for k, v in raw_headers.items()}
+            {
+                str(k): str(v)
+                for k, v in raw_headers.items()
+                if isinstance(v, (str, int, float, bool))
+            }
             if isinstance(raw_headers, dict)
             else {}
         )
-        transport = str(data.get("type") or data.get("transport") or "").strip().lower()
+        raw_type = data.get("type")
+        raw_transport = data.get("transport")
+        transport = (
+            (raw_type if isinstance(raw_type, str) and raw_type else "")
+            or (raw_transport if isinstance(raw_transport, str) else "")
+        ).strip().lower()
         startup = data.get("startup_timeout_sec")
-        if not isinstance(startup, (int, float)) or startup <= 0:
+        if isinstance(startup, bool) or not isinstance(startup, (int, float)) or startup <= 0:
             startup = None
+        raw_cwd = data.get("cwd")
+        cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd else None
+        raw_command = data.get("command")
+        command = raw_command if isinstance(raw_command, str) else None
+        raw_url = data.get("url")
+        raw_server_url = data.get("serverUrl")
+        url = (
+            raw_url if isinstance(raw_url, str) and raw_url
+            else raw_server_url if isinstance(raw_server_url, str) and raw_server_url
+            else None
+        )
         return cls(
             name=name,
-            command=data.get("command"),
-            args=[str(a) for a in args],
-            env={str(k): str(v) for k, v in env.items()},
-            url=data.get("url") or data.get("serverUrl"),
+            command=command,
+            args=args,
+            env=env,
+            url=url,
             transport=transport,
             source=source,
             client=client,
             scope=scope,
-            env_passthrough=[str(name) for name in env_vars if str(name).strip()],
+            env_passthrough=env_vars,
             headers=headers,
             startup_timeout=float(startup) if startup else None,
+            cwd=cwd,
         )
 
 

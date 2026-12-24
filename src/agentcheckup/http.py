@@ -31,27 +31,57 @@ _SENSITIVE_PARTS = frozenset(
 _SENSITIVE_WHOLE = frozenset(
     {"code", "session", "sessionid", "apikey", "authorization", "signature", "credentials"}
 )
+#: Known compound credential names, matched case-insensitively with separators
+#: removed. Covers camelCase / PascalCase / acronym / arbitrary-casing forms
+#: (accessToken, APIKey, AcCeSsToKeN) without substring matching — so `monkey`,
+#: `keyboard`, `keyframe` and `tokenization` are not false positives.
+_SENSITIVE_COMPOUNDS = frozenset(
+    {
+        "accesstoken", "refreshtoken", "idtoken", "authtoken", "bearertoken",
+        "sessiontoken", "apikey", "apisecret", "clientsecret", "clientkey",
+        "privatekey", "secretkey", "accesskey", "secretaccesskey", "appsecret",
+    }
+)
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 
 def _is_sensitive_param(name: str) -> bool:
-    norm = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+    raw = str(name)
+    # Split camelCase / PascalCase / acronym boundaries BEFORE lowercasing so
+    # `accessToken` -> `access_token` and `APIKey` -> `api_key`.
+    spaced = _CAMEL_BOUNDARY.sub("_", raw)
+    norm = re.sub(r"[^a-z0-9]+", "_", spaced.lower()).strip("_")
     if not norm:
         return False
-    return norm in _SENSITIVE_WHOLE or any(
-        part in _SENSITIVE_PARTS for part in norm.split("_")
+    if norm in _SENSITIVE_WHOLE or norm in _SENSITIVE_COMPOUNDS:
+        return True
+    if any(part in _SENSITIVE_PARTS for part in norm.split("_")):
+        return True
+    # Arbitrary mixed casing (e.g. AcCeSsToKeN) destroys word boundaries:
+    # compare the separator-free lowercase form against the same known names.
+    compact = re.sub(r"[^a-z0-9]+", "", raw.lower())
+    return (
+        compact in _SENSITIVE_WHOLE
+        or compact in _SENSITIVE_COMPOUNDS
+        or compact in _SENSITIVE_PARTS
     )
 
 
 def _redact_query(query: str) -> str:
     if not query:
         return query
-    pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
-    if not pairs:
+    # Split manually on both '&' and ';' so `a=1;token=SECRET` cannot hide a
+    # sensitive parameter inside a non-sensitive parameter's value.
+    masked: list[tuple[str, str]] = []
+    for piece in re.split(r"[&;]", query):
+        if not piece:
+            continue
+        raw_k, _, raw_v = piece.partition("=")
+        key = urllib.parse.unquote_plus(raw_k)
+        value = urllib.parse.unquote_plus(raw_v)
+        masked.append((key, "<redacted>" if _is_sensitive_param(key) else value))
+    if not masked:
         return query
-    masked = [
-        (key, "<redacted>" if _is_sensitive_param(key) else value)
-        for key, value in pairs
-    ]
     return urllib.parse.urlencode(masked).replace("%3C", "<").replace("%3E", ">")
 
 
@@ -75,11 +105,66 @@ def redact_url(url: str) -> str:
     if "@" in netloc:
         netloc = "<redacted>@" + netloc.rsplit("@", 1)[1]
     fragment = parts.fragment
-    if "=" in fragment:
-        fragment = _redact_query(fragment)
+    if "=" in fragment or "%3d" in fragment.lower():
+        fragment = _redact_query(urllib.parse.unquote(fragment))
     return urllib.parse.urlunsplit(
         (parts.scheme, netloc, parts.path, _redact_query(parts.query), fragment)
     )
+
+
+_URL_IN_TEXT = re.compile(r"https?://[^\s\"'<>]+", re.I)
+
+
+def server_secret_values(url: str | None, headers: dict[str, str] | None = None) -> list[str]:
+    """Collect credential values from a server config for output scrubbing.
+
+    Used only in-process to strip leaked values from upstream error strings.
+    """
+    values: list[str] = []
+    if url:
+        try:
+            parts = urllib.parse.urlsplit(str(url))
+        except ValueError:
+            parts = None
+        if parts is not None:
+            for raw_pair in re.split(r"[&;]", parts.query):
+                raw_k, _, raw_v = raw_pair.partition("=")
+                key = urllib.parse.unquote_plus(raw_k)
+                val = urllib.parse.unquote_plus(raw_v)
+                if _is_sensitive_param(key) and len(val) >= 3:
+                    values.append(val)
+            if "@" in parts.netloc:
+                userinfo = parts.netloc.rsplit("@", 1)[0]
+                for piece in userinfo.split(":"):
+                    if len(piece) >= 3:
+                        values.append(piece)
+    for val in (headers or {}).values():
+        text = str(val)
+        # Strip "Bearer " prefix too so the bare token is masked even if the
+        # header name itself is echoed in an error message.
+        candidate = text.split(None, 1)[1] if text.lower().startswith("bearer ") else text
+        if len(candidate) >= 4:
+            values.append(candidate)
+        if len(text) >= 4:
+            values.append(text)
+    # Longest first so a short value cannot partially unmask a longer one.
+    return sorted(set(values), key=lambda s: (-len(s), s))
+
+
+def sanitize_text(text: str, secrets: list[str] | tuple[str, ...] = ()) -> str:
+    """Scrub URLs and known credential values from a user-visible error string.
+
+    Keeps non-sensitive structure (scheme, host, path, error wording) intact so
+    diagnostics stay actionable without leaking tokens.
+    """
+    out = _URL_IN_TEXT.sub(lambda m: redact_url(m.group(0)), str(text))
+    for secret in secrets:
+        if not secret:
+            continue
+        for variant in {secret, urllib.parse.quote(secret, safe="")}:
+            if len(variant) >= 3:
+                out = out.replace(variant, "<redacted>")
+    return out
 
 
 def _client_version() -> str:

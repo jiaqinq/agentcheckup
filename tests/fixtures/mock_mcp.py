@@ -41,7 +41,13 @@ def main() -> int:
     parser.add_argument("--mode", default="ok")
     parser.add_argument("--pages", type=int, default=3)
     parser.add_argument("--delay", type=float, default=30.0)
+    parser.add_argument("--log-start", default=None)
     args = parser.parse_args()
+
+    if args.log_start:
+        # Append-only probe counter: each physical process start adds one line.
+        with open(args.log_start, "a", encoding="utf-8") as fh:
+            fh.write("started\n")
 
     mode = args.mode
 
