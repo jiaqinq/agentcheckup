@@ -136,7 +136,7 @@ Large manifests must not turn into quadratic CPU or memory bills:
   (scenario A, `--max-pairs 1`, Python 3.12.7 / Windows): 500 tools 0.0098 s →
   0.0026 s, 4,000 0.502 s → 0.029 s, 8,000 2.094 s → 0.063 s, with 0 scorings and
   `status: complete` in both trees (there is genuinely nothing comparable).
-  Findings counts in every other round-2 scenario are identical before/after, so
+  Findings counts in every other client-compatibility scenario are identical before/after, so
   no valid candidate was dropped to buy speed; the extra index costs ~10–35 % time
   and ~30 % traced memory on those scenarios.
 - **Per-group output limit** (`MAX_PER_GROUP = 200`) applies per rule per group,

@@ -520,8 +520,8 @@ collisions cost O(n) rather than O(n²). Only the soft-overlap phase enumerates
 pairs, from a token index, rarest tokens first, under a budget.
 
 Measured with `scripts/perf.py` on this repository (Windows, Python 3.12.7,
-tracemalloc enabled during timing as `perf.py` measures; both 0.10.2 snapshot and
-0.11.0 tree measured on the same machine):
+tracemalloc enabled during timing as `perf.py` measures; both the 0.10.2 development
+snapshot and the 0.11.0 tree were measured on the same machine):
 
 | tools | naive list(combinations) traced peak | 0.10.2 traced peak / time | 0.11.0 traced peak / time | planted collision found |
 |---:|---:|---:|---:|:--:|

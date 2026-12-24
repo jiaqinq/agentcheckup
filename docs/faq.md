@@ -192,7 +192,7 @@ remain visible even when every finding is baselined. Config read failures
 
 ## A config file is corrupt — why did the audit still say 100%?
 
-It should not, and since the second 0.11.0 review round it does not. Server
+It should not, and since 0.11.0 it does not. Server
 coverage only counts servers from configs that could actually be read, so a good
 config plus a corrupt one legitimately shows `coverage: 1/1 (100%)`. The missing
 half is reported separately:

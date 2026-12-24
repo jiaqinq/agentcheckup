@@ -139,7 +139,7 @@ agentcheckup rules                              # 列出全部规则
   归一化为空的特征不再互相碰撞；中文单字（如 `中` 与 `文`）保留单字 token，正常工作。
 - 原名完全相同的 pair 只归 `AGT201` 管，即使 `AGT201` 组达到 200 条上限被截断，
   也不会改头换面以 `AGT202` 或 `AGT203` 重新出现。
-- **同一物理 server 被多个客户端声明**（第二轮审查修复）：启动身份完全相同的条目
+- **同一物理 server 被多个客户端声明**：启动身份完全相同的条目
   只探测一次，但保留**全部**客户端归属（`ServerConfig.clients` / `ToolRef.clients`）。
   是否冲突按客户端集合**是否有交集**判定：`shared` 属于 Codex+Cursor、`extra` 只属于
   Cursor 时，二者在 Cursor 内真实相遇 → `AGT201`（error）；只有集合完全不相交才是
@@ -182,7 +182,7 @@ config errors (not hidden by baseline):
   Result: INCOMPLETE — limited coverage or partial analysis; …
 ```
 
-**不完整结果不会再说 `Ship it`**（第二轮审查修复）：只有「配置全部读成功 + 服务器
+**不完整结果不会再说 `Ship it`**：只有「配置全部读成功 + 服务器
 全部验证 + 工具清单未截断 + 冲突分析 complete + 基线没有隐藏任何发现」时才输出
 `No findings. Ship it.`。其余情况等级标注 `(provisional)` 并给出 `Result: INCOMPLETE`
 与原因；单 server 的 `not_applicable`、基线过滤后无新增也各有专门措辞。未执行的检查
@@ -214,8 +214,8 @@ note: additional tool overlaps may not have been evaluated (soft comparison budg
   过滤跳过者），因此也约束 `seen` 内存（`soft_unique_candidates`）。触发时标
   `soft_truncation_reason="work_budget"`；打分预算用尽则是 `"scoring_budget"`，
   两者在报告里分开呈现，不会把「没打分」和「没找完」混为一谈。
-- **候选生成按客户端兼容性建索引**（第二轮审查修复）：已知客户端只访问自己的 server
-  bucket 加未知归属 bucket，互不相交的客户端之间**零** bucket/pair 扫描。审查场景
+- **候选生成按客户端兼容性建索引**：已知客户端只访问自己的 server
+  bucket 加未知归属 bucket，互不相交的客户端之间**零** bucket/pair 扫描。测试场景
   （共享词元、每个工具各属一个不同客户端，`--max-soft-pairs 1`）实测：500 工具
   0.0098s → 0.0026s，4,000 0.502s → 0.029s，8,000 2.094s → 0.063s，打分 0 次、
   bucket/candidate 访问 0 次，且 `status: complete`（确实没有可比较的 pair，不是被截断）。
@@ -239,14 +239,14 @@ note: additional tool overlaps may not have been evaluated (soft comparison budg
   相同的规则、冲突对方向与顺序（已用多哈希种子子进程测试验证）。输入工具或预算不同，
   结果当然可能不同。
 - **基线迁移提醒**：`Finding.fingerprint` 公式未变，`version: 1` 文件格式跨版本可读
-  （已用 0.10.0 / 0.10.2 / 0.11.0-round1 写出的基线在本版读取验证）。非冲突规则
+  （已用 0.10.0 / 0.10.2 / 0.11.0 预发布版本写出的基线在本版读取验证）。非冲突规则
   （工具规则、配置规则、`AGT004`、`AGT105`、`AGT205`）与 `AGT201` 指纹**完全不变**；
   只有 `AGT202`/`AGT204`（冲突对方向统一为规范顺序）与 `AGT203`（文案不再声称随机选择）
-  在 0.11.0 变过一次，本轮之后保持稳定，且相同语义的不同输入顺序不会再改变指纹。
+  在 0.11.0 变过一次，此后保持稳定，且相同语义的不同输入顺序不会再改变指纹。
   迁移是显式手动的：升级后先跑一次 `--baseline`，变化的条目会作为**新发现**出现
-  （安全方向，不会悄悄隐藏新问题），审查后确认只是上述修复再用 `--write-baseline`
+  （安全方向，不会悄悄隐藏新问题），确认只是上述修复后再用 `--write-baseline`
   刷新并提交。工具不会自动改写你的基线，也不会按规则号或工具名做粗粒度匹配。
-- **dry-run 与失败原因脱敏**（第二轮审查修复）：`audit --dry-run` 的远程 URL 经
+- **dry-run 与失败原因脱敏**：`audit --dry-run` 的远程 URL 经
   `redact_url` 输出，命令参数里的 URL 同样脱敏；`_introspect` 返回的失败原因会清除
   URL 凭据、Header 值与敏感 env 值后才进入 text/JSON/SARIF/baseline。内部实际连接
   URL 不被修改，dry-run 仍然零进程、零网络。第三轮补齐驼峰/帕斯卡/缩写形式敏感参数
