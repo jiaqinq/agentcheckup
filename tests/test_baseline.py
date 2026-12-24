@@ -159,3 +159,74 @@ def test_baseline_works_at_every_threshold(tmp_path, capsys, severity):
     capsys.readouterr()
 
     assert main(["scan", str(manifest), "--baseline", str(baseline), "--fail-on", severity]) == 0
+
+
+# --------------------------------------------------------------------------- #
+# Round-2 P2: fingerprints must not move with input order, and a version-1
+# baseline written by another run must still be readable (format compatibility).
+# --------------------------------------------------------------------------- #
+
+
+def test_conflict_fingerprints_are_input_order_independent():
+    import itertools
+
+    from agentcheckup import cli
+    from agentcheckup.discovery import resolve_scopes
+    from agentcheckup.engine import lint_audit
+    from agentcheckup.models import ServerConfig, Tool
+
+    def mk(name, cmd, client):
+        return ServerConfig(name=name, command=cmd, client=client, scope="user")
+
+    declarations = [
+        mk("shared", "mock1", "Codex CLI"),
+        mk("shared", "mock1", "Cursor"),
+        mk("extra", "mock2", "Cursor"),
+    ]
+    tool = Tool.from_raw({"name": "read_file", "description": "Read a file.", "inputSchema": {}})
+
+    base = None
+    for perm in itertools.permutations(range(3)):
+        # Use the real identity pipeline (scope resolution -> physical merge ->
+        # deterministic instance keys), not position-based keys.
+        kept, shadowed = resolve_scopes([declarations[i] for i in perm])
+        ss = cli._dedupe(kept)
+        cli._assign_instances(ss)
+        report = lint_audit(ss, {s.key: [tool] for s in ss}, shadowed=shadowed)
+        fps = sorted(f.fingerprint for f in report.findings if f.rule.startswith("AGT2"))
+        assert fps, "expected at least one conflict finding"
+        if base is None:
+            base = fps
+        else:
+            assert fps == base
+
+
+def test_version1_baseline_from_another_run_is_readable(tmp_path, capsys):
+    """A hand-written version-1 file (as an older release would emit) is accepted."""
+    manifest = bad_manifest(tmp_path)
+    baseline = tmp_path / "old.json"
+    # Write with the current CLI, then rewrite the file in the exact older shape
+    # (version + findings with fingerprint/rule/severity/tool/message).
+    main(["scan", str(manifest), "--write-baseline", str(baseline)])
+    capsys.readouterr()
+    payload = json.loads(baseline.read_text(encoding="utf-8"))
+    assert payload["version"] == 1
+    older_shape = {
+        "version": 1,
+        "findings": [
+            {
+                "fingerprint": f["fingerprint"],
+                "rule": f["rule"],
+                "severity": f["severity"],
+                "tool": f.get("tool"),
+                "message": f["message"],
+            }
+            for f in payload["findings"]
+        ],
+    }
+    baseline.write_text(json.dumps(older_shape, indent=2), encoding="utf-8")
+    code = main(["scan", str(manifest), "--baseline", str(baseline), "--fail-on", "warning"])
+    out = capsys.readouterr()
+    assert code == 0
+    assert "not a baseline" not in out.err
+    assert "known" in out.out.lower()

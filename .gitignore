@@ -32,3 +32,6 @@ scratch/
 
 # Local sandbox: copies of real client configs for experiments. Never commit.
 sandbox/
+
+# Local sandbox for isolated tests and benchmarks. Never commit.
+.sandbox/

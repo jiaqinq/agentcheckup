@@ -110,6 +110,9 @@ agentcheckup audit --dry-run   # print the commands, execute nothing
 agentcheckup audit --no-spawn  # audit the config only, no tools, no conflicts
 ```
 
+To introspect a single remote endpoint without writing a config, use
+`agentcheckup scan --url https://example.com/mcp`.
+
 ## How do I use it in CI without failing on existing problems?
 
 Record a baseline, then fail only on new findings:
@@ -133,7 +136,8 @@ Names are now split into character bigrams: `读取文件` → `读取`, `取文
 
 It did not answer `tools/list` within the timeout. Common causes: a missing
 credential in the environment, a remote `url` endpoint that refused the request
-(401/403, DNS, or timeout), or a slow start.
+(401/403, DNS, or timeout), a `type: sse` endpoint (legacy HTTP+SSE is not
+supported), or a slow start.
 
 The report separates this from "clean":
 
@@ -149,6 +153,92 @@ set `startup_timeout_sec` in a Codex config to give one server more room.
 Because they are never loaded together. Cursor and Codex each read their own
 config. The same tool name in both is reported as `AGT204` (info), not `AGT201`
 (error). Within one client it is still an error.
+
+Since 0.11.0 the same reasoning applies to soft description overlap (`AGT203`):
+two tools from two *known, different* clients are not scored for soft overlap at
+all, so they never produce an `AGT203` warning. If a client's name is unknown we
+stay conservative and still check.
+
+## Server coverage says 100% — why does it say `conflict analysis: partial`?
+
+Coverage measures **server fetches**: every server answered `tools/list`. Conflict
+analysis measures **what the algorithm could compare on those tools**. With a
+large manifest, soft comparison can hit `--max-soft-pairs` (default 60,000) or a
+collision group can exceed the 200-per-group output limit. Both are reported as
+`conflict analysis: partial` rather than pretending the analysis was exhaustive.
+
+Example when every server is reachable:
+
+```console
+coverage: 8/8 server(s) inspected (100%), 0 unverified
+conflict analysis: partial
+soft comparisons: 60,000 / 60,000
+note: additional tool overlaps may not have been evaluated (soft comparison budget reached).
+```
+
+What to do: raise `--max-soft-pairs` if you want more soft coverage (it costs
+time, roughly linearly in the budget), or fix the largest collision groups so
+their tool names stop repeating. In CI, `--require-complete` turns an incomplete
+analysis into exit code 1 (incompatible with `--no-spawn`).
+
+## Does `--baseline` hide incomplete analysis or server failures?
+
+No. Baselines filter only matching finding fingerprints. Coverage lines,
+`AGT105` failures (unless themselves explicitly recorded in a baseline) and the
+`conflict analysis:` / `conflict output:` status lines in text, JSON and SARIF
+remain visible even when every finding is baselined. Config read failures
+(`configs_failed` / `config_diagnostics`) are never baselined away either, and
+`--require-complete` still fails on them.
+
+## A config file is corrupt — why did the audit still say 100%?
+
+It should not, and since 0.11.0 it does not. Server
+coverage only counts servers from configs that could actually be read, so a good
+config plus a corrupt one legitimately shows `coverage: 1/1 (100%)`. The missing
+half is reported separately:
+
+```console
+configs: 1/2 config(s) loaded (1 failed)
+config errors (not hidden by baseline):
+    invalid_json: explicit (…/b.json) — config is not valid JSON (line 1, column 2)
+  Grade A (provisional)   Score  90/100   2 info
+  Result: INCOMPLETE — limited coverage or partial analysis; …
+```
+
+Statuses are `ok`, `empty` (a valid file with no servers — not a failure),
+`not_found`, `permission_denied`, `encoding_error`, `invalid_json`, `invalid_toml`,
+`invalid_root`, `tomllib_unavailable` (Python 3.10 has no `tomllib`) and
+`read_error`. Messages never quote file contents or credentials. Candidate paths
+that auto-discovery never found are not reported as broken.
+
+## Does `--fail-on never` disable `--require-complete`?
+
+No. They answer different questions. `--fail-on` gates on *finding severity*;
+`--require-complete` gates on *whether the audit finished*. With
+`--fail-on never --require-complete`, an unreadable config, an unverified/partial
+server, or partial/disabled conflict analysis still exits 1. Without
+`--require-complete`, `--fail-on never` exits 0 but the report is still labelled
+provisional/incomplete. `--require-complete` cannot be combined with `--no-spawn`
+or `--dry-run` (exit 2), because neither inspects tools.
+
+## Two clients declare the same server — is that a conflict?
+
+The physical server is probed once and belongs to both clients. Whether a *pair*
+conflicts depends on whether the two client sets intersect: `shared` owned by
+Codex CLI + Cursor versus `extra` owned by Cursor is a real Cursor collision
+(`AGT201`, error), while Codex-only versus Cursor-only stays `AGT204` (info).
+Unknown ownership stays conservative. The answer no longer depends on which
+config file was read first.
+
+## I upgraded and my baseline stopped matching some conflicts
+
+Expected for three rules, once, in 0.11.0: `AGT202` and `AGT204` (pair orientation
+is now canonical) and `AGT203` (the message no longer claims random choice).
+`AGT201`, all tool rules, all config rules, `AGT004`, `AGT105` and `AGT205`
+fingerprints are unchanged, and the `version: 1` file format is still read
+correctly. Unmatched entries surface as *new* findings — the safe direction.
+Review them, then refresh once with `--write-baseline` and commit. The tool never
+rewrites your baseline and never matches by rule id or tool name alone.
 
 ## What is it not?
 

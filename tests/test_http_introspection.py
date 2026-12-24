@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from agentcheckup.http import HttpSession
+from agentcheckup.http import HttpSession, _parse_sse, redact_url
 from agentcheckup.loader import LoadError
 from agentcheckup.models import ServerConfig
 
@@ -193,14 +193,14 @@ def test_unreachable_url(monkeypatch) -> None:
     # No wire format to exercise here, and a closed port is proxy- and
     # firewall-dependent, so this one pins the error mapping directly.
     import urllib.error
-    import urllib.request
 
     def boom(*args, **kwargs):
         raise urllib.error.URLError("connection refused")
 
-    monkeypatch.setattr(urllib.request, "urlopen", boom)
+    session = HttpSession("http://127.0.0.1:9/mcp", timeout=1)
+    monkeypatch.setattr(session._opener, "open", boom)
     with pytest.raises(LoadError, match="could not reach"):
-        HttpSession("http://127.0.0.1:9/mcp", timeout=1).list_tools()
+        session.list_tools()
 
 
 def test_timeout_is_a_deadline() -> None:
@@ -269,3 +269,141 @@ def test_introspect_reports_a_remote_failure() -> None:
     assert tools == []
     assert failure is not None and "requires authentication" in failure
     assert partial is None
+
+
+def test_server_config_parses_transport() -> None:
+    legacy = ServerConfig.from_raw("old", {"type": "sse", "url": "https://example.test/sse"})
+    current = ServerConfig.from_raw(
+        "new", {"type": "streamable-http", "url": "https://example.test/mcp"}
+    )
+
+    assert legacy.transport == "sse"
+    assert current.transport == "streamable-http"
+
+
+def test_introspect_rejects_legacy_sse() -> None:
+    from agentcheckup.cli import _introspect
+
+    server = ServerConfig(name="old", url="https://example.test/sse", transport="sse")
+    tools, failure, partial = _introspect(server, timeout=1)
+
+    assert tools == []
+    assert failure is not None and "legacy HTTP+SSE" in failure
+    assert partial is None
+
+
+def test_dedupe_keeps_transports_apart() -> None:
+    from agentcheckup.cli import _dedupe
+
+    http = ServerConfig(name="a", url="https://example.test/mcp", transport="http")
+    sse = ServerConfig(name="b", url="https://example.test/mcp", transport="sse")
+
+    assert len(_dedupe([http, sse])) == 2
+
+
+def test_agt105_hint_names_the_url_for_a_remote_server() -> None:
+    from agentcheckup.engine import lint_audit
+
+    server = ServerConfig(name="remote", url="https://example.test/mcp")
+    report = lint_audit([server], {}, failures={"remote": "HTTP 401"})
+    finding = next(f for f in report.findings if f.rule == "AGT105")
+
+    assert "URL" in finding.hint
+
+
+def test_agt105_hint_names_the_command_for_a_stdio_server() -> None:
+    from agentcheckup.engine import lint_audit
+
+    server = ServerConfig(name="local", command="python")
+    report = lint_audit([server], {}, failures={"local": "exited"})
+    finding = next(f for f in report.findings if f.rule == "AGT105")
+
+    assert "command" in finding.hint
+
+
+def test_scan_url_reads_the_manifest(capsys) -> None:
+    from agentcheckup.cli import main
+
+    with mock_server() as (url, _state):
+        code = main(["scan", "--url", url, "--format", "json"])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code in (0, 1)
+    assert payload["tool_count"] == 2
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://h/mcp?token=SECRET123", "https://h/mcp?token=<redacted>"),
+        ("https://h/mcp?api_key=abc&page=1", "https://h/mcp?api_key=<redacted>&page=1"),
+        ("https://user:pass@h/mcp", "https://<redacted>@h/mcp"),
+        ("https://h/mcp?monkey=1&keyboard=2", "https://h/mcp?monkey=1&keyboard=2"),
+        ("https://h/mcp#access_token=abc", "https://h/mcp#access_token=<redacted>"),
+        ("https://h/mcp?client_secret=abc", "https://h/mcp?client_secret=<redacted>"),
+    ],
+)
+def test_redact_url_masks_credentials(url: str, expected: str) -> None:
+    assert redact_url(url) == expected
+
+
+def test_failure_reason_does_not_leak_url_token(monkeypatch) -> None:
+    import urllib.error
+
+    def boom(*args, **kwargs):
+        raise urllib.error.URLError("connection refused")
+
+    session = HttpSession(
+        "https://user:pass@h.example/mcp?token=SUPERSECRET123", timeout=1
+    )
+    monkeypatch.setattr(session._opener, "open", boom)
+    with pytest.raises(LoadError) as exc:
+        session.list_tools()
+
+    assert "SUPERSECRET123" not in str(exc.value)
+    assert "pass" not in str(exc.value)
+
+
+def test_scan_url_source_is_redacted(capsys) -> None:
+    from agentcheckup.cli import main
+
+    with mock_server() as (url, _state):
+        code = main(["scan", "--url", f"{url}?token=SUPERSECRET123", "--format", "json"])
+
+    output = capsys.readouterr().out
+    assert code in (0, 1)
+    assert "SUPERSECRET123" not in output
+    assert "<redacted>" in json.loads(output)["source"]
+
+
+def test_rejects_non_http_scheme() -> None:
+    with pytest.raises(LoadError, match="unsupported URL scheme"):
+        HttpSession("ftp://example.com/mcp")
+
+
+def test_sse_reply_with_string_id_is_accepted() -> None:
+    body = json.dumps({"jsonrpc": "2.0", "id": "2", "result": {"tools": TOOLS}})
+    raw = f"data: {body}\n\n".encode()
+    assert _parse_sse(raw, want_id=2)["result"]["tools"] == TOOLS
+
+
+def test_scan_timeout_is_honoured(capsys) -> None:
+    from agentcheckup.cli import main
+
+    with mock_server(delay=0.6) as (url, _state):
+        code = main(["scan", "--url", url, "--timeout", "0.1"])
+
+    assert code == 2
+    assert "timed out" in capsys.readouterr().err
+
+
+def test_loopback_endpoint_bypasses_system_proxy(monkeypatch) -> None:
+    # A dead proxy makes any request routed through it fail immediately, so this
+    # only passes if the loopback URL is fetched directly.
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+
+    with mock_server() as (url, _state):
+        tools = HttpSession(url, timeout=5).list_tools()
+
+    assert [tool.name for tool in tools] == ["read_file", "search"]

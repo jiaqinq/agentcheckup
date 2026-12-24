@@ -189,12 +189,27 @@ def test_hard_collision_is_found_in_a_large_manifest():
     assert any("planted" in (c.a.server, c.b.server) for c in found if c.rule == "AGT201")
 
 
-def test_soft_phase_is_bounded_by_the_budget():
-    """A pathological manifest must not run unbounded soft comparisons."""
+def test_soft_phase_is_bounded_by_the_budget(monkeypatch):
+    """Actual similarity scorings — not just the return type — stay <= max_pairs."""
+    from agentcheckup import conflicts as conflicts_mod
+    from agentcheckup.conflicts import analyze_conflicts
+
+    calls: list[tuple[str, str]] = []
+    real = conflicts_mod.is_ambiguous
+
+    def counting(a, b, threshold=0.55):
+        calls.append((a.qualified, b.qualified))
+        return real(a, b, threshold=threshold)
+
+    monkeypatch.setattr(conflicts_mod, "is_ambiguous", counting)
     refs = [
         ref(f"server{i % 50}", f"read_file_{i}", "Read a file and return its text.")
         for i in range(3000)
     ]
-    # A tiny budget keeps the call fast; the point is that it returns at all.
-    found = detect_conflicts(refs, max_pairs=100)
+    found, stats = analyze_conflicts(refs, max_pairs=100)
+
     assert isinstance(found, list)
+    assert len(calls) == 100, f"expected exactly 100 scorings, got {len(calls)}"
+    assert stats.soft_pairs_scored == 100
+    assert stats.soft_analysis_truncated is True
+    assert len(calls) == len(set(calls)), "the same pair was scored more than once"

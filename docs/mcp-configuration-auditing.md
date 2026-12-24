@@ -35,8 +35,58 @@ Four JSON shapes are handled, because clients disagree about nesting:
 ```
 
 Codex uses TOML, not JSON. On Python 3.10 `tomllib` does not exist, so that config
-is skipped — and the skip is **announced on stderr** rather than swallowed. A
-silent skip makes a Codex user believe they have no servers configured.
+cannot be parsed — and the failure is **announced** (stderr plus a structured
+`tomllib_unavailable` diagnostic) rather than swallowed. A silent skip makes a
+Codex user believe they have no servers configured.
+
+### Config files that could not be read
+
+Every requested config gets a diagnostic, and a corrupt file is never confused
+with a valid empty one:
+
+| status | meaning | counts as loaded |
+|---|---|:--:|
+| `ok` | parsed, declares servers | yes |
+| `empty` | valid file, no MCP servers | yes |
+| `not_found` | explicit `--config` path does not exist | no |
+| `permission_denied` | no read permission | no |
+| `encoding_error` | not valid UTF-8 | no |
+| `invalid_json` / `invalid_toml` | syntax error | no |
+| `invalid_root` | top level is not an object/table | no |
+| `invalid_server_block` | an MCP server block is not an object (e.g. `"mcpServers": []`, `"oops"` or `null`) | no |
+| `invalid_server_entry` | a server declaration is not an object (e.g. `"bad": "oops"`) | no |
+| `invalid_field_type` | a supported field has the wrong type (e.g. `command: []`, `url: {}`) | no |
+| `tomllib_unavailable` | Python 3.10, no TOML parser | no |
+| `read_error` | other OS-level read failure | no |
+
+Structural validation covers the shapes this project actually reads:
+`mcpServers`, `servers`, `mcp_servers`, `context_servers`, `mcp.servers`,
+`mcp.mcpServers`, the matching `projects.<cwd>.mcpServers` entry, and Codex TOML
+(`mcp_servers` / `mcpServers`). Fields checked: `command`, `url`, `serverUrl`,
+`args`, `env`, `headers`, `env_vars`, `cwd`, `transport`, `type` and
+`startup_timeout_sec`. Scalar `env`/`headers` values stay accepted (converted to
+strings); lists/objects are rejected. Unknown extra keys inside a server entry and
+unrelated top-level keys in generic settings files are ignored, and non-matching
+project entries are not validated. When a file mixes valid and invalid
+declarations, the valid servers are still audited while the file is marked failed
+(`ok: false`, `configs_failed += 1`) and the invalid declarations never reach
+launch identity, scope ordering, instance assignment or process start. The
+diagnostic `detail` (and structured `issues` list) names the block/server/field and
+the expected vs actual type — never the raw value.
+
+Reports carry `configs_requested`, `configs_loaded`, `configs_failed` and
+`config_diagnostics` (text, JSON and SARIF). Server coverage keeps its old meaning
+— it only counts servers from configs that were readable — so a good config plus a
+corrupt one shows `coverage: 1/1 (100%)` **and** `configs: 1/2 loaded (1 failed)`
+with a provisional grade. Diagnostic messages never quote file contents,
+credentials, env values or authorization headers. Candidate paths that
+auto-discovery never found are not reported as broken; a discovered file that then
+fails to read is.
+
+`--require-complete` treats a config read failure as incomplete and exits 1 even
+with `--fail-on never`. In normal mode a config failure exits non-zero unless you
+explicitly pass `--fail-on never`. Diagnostics are per-audit: nothing is stored in
+module-level state, so consecutive audits in one process cannot cross-contaminate.
 
 ```bash
 # Narrow to the clients you care about

@@ -20,9 +20,11 @@ agentcheckup
 ```
 
 ```console
-agentcheckup 0.10.0  |  2 server(s)  |  4 tool(s)  |  ~442 tokens per request
+agentcheckup 0.11.0  |  2 server(s)  |  4 tool(s)  |  ~442 tokens per request
 source: 1 config(s)
 coverage: 2/2 server(s) inspected (100%), 0 unverified
+conflict analysis: complete
+soft comparisons: 0 / 60,000
 
   Grade B    Score  88/100   1 error
 
@@ -44,8 +46,9 @@ user's machine — run `agentcheckup` yourself for your own numbers.
 | **Cross-server conflicts** | The same tool name in two servers (`AGT201`), the same name once normalised (`AGT202`), overlapping descriptions (`AGT203`), the same name in two *different clients* (`AGT204`), and the same server at two *scopes* of one client (`AGT205`). The last two are informational: neither is a collision you can fix by renaming a tool. |
 | **MCP config risks** | Unpinned `npx`/`uvx` packages, plaintext credentials, filesystem servers rooted at a volume root, shell wrapping, permission-bypass flags, prompt injection hidden in tool descriptions. |
 | **Tool-manifest overhead** | A rough token cost for the manifest your agent re-sends on every request. An estimate from the schemas, not a billed figure. |
-| **Remote servers** | `url` servers are introspected over Streamable HTTP (JSON or SSE), not skipped, so their tools take part in conflict detection. |
-| **CI integration** | `--format sarif`, `--fail-on`, `--min-score`, `--baseline`, and a GitHub Action. |
+| **Remote servers** | `url` servers are introspected over Streamable HTTP (JSON or SSE), not skipped, so their tools take part in conflict detection. See [remote MCP servers](docs/remote-mcp-servers.md). |
+| **Bounded conflict analysis** | Soft scoring is capped by `--max-soft-pairs` (default 60,000 real scorings, not candidate tuples) and candidate generation by a separate work budget; each conflict group has its own per-rule 200-finding cap; cross-client soft overlap is not flagged; `conflict_analysis.status` reports `complete` / `partial` / `disabled` / `not_applicable` separately from server coverage, with explicit truncation reasons. |
+| **CI integration** | `--format sarif`, `--fail-on`, `--min-score`, `--baseline`, `--require-complete`, and a GitHub Action. |
 
 38 rules, zero runtime dependencies, Python 3.10+.
 
@@ -79,6 +82,7 @@ to be.
 |---|---|
 | [Detecting MCP tool name conflicts](docs/mcp-tool-conflict-detection.md) | What a conflict is, the four rule ids, and the normalisation rules |
 | [Auditing MCP server configuration](docs/mcp-configuration-auditing.md) | Every client it finds, the config rules, and what "audit" does not mean |
+| [Remote MCP servers](docs/remote-mcp-servers.md) | Streamable HTTP, `headers`, and what is deliberately not supported |
 | [Tool manifest token cost](docs/mcp-tool-manifest-token-cost.md) | How the estimate is produced, and why it is not a bill |
 | [GitHub Action reference](docs/github-action.md) | Inputs, outputs, SARIF, auto-discovery in CI |
 | [Rule reference](docs/rules.md) | All 38 rules with the reasoning behind each |
@@ -175,6 +179,8 @@ agentcheckup --no-discover       # audit only what you passed with --config
 agentcheckup --timeout 40        # slow server? give it longer
 agentcheckup --format json       # machine-readable
 agentcheckup --fail-on warning   # CI gate
+agentcheckup --max-soft-pairs 200000  # raise soft AGT203 scoring budget (0 disables soft only)
+agentcheckup --require-complete  # CI strict mode: exit 1 if tools or conflict analysis incomplete
 ```
 
 ### One server at a time
@@ -182,6 +188,7 @@ agentcheckup --fail-on warning   # CI gate
 ```bash
 agentcheckup scan tools.json                    # {"tools": [...]}, {"result": {...}} or a log
 agentcheckup scan --cmd "python my_server.py"   # live stdio handshake
+agentcheckup scan --url https://example.com/mcp --timeout 30 # live remote handshake
 agentcheckup config ~/.claude.json              # config rules only
 agentcheckup rules                              # list every rule
 ```
@@ -241,12 +248,21 @@ than by a segmenter, because a segmenter is a dependency. It is cruder than a re
 word split, but without it every Chinese description produced an empty token set
 and two Chinese tools could never be compared at all.
 
-A pair is flagged when the descriptions overlap ≥ 65% **and** the names share a
-head noun, or when the blended score clears 0.55. The shared-noun requirement is
-what keeps `search_repositories` and `search_documents` apart — without it the
-false-positive rate made the report untrustworthy, which is worse than no report.
+A soft-overlap pair (`AGT203`) is flagged when the names share **at least one name
+token** and either descriptions overlap ≥ 65% or the blended score clears 0.55.
+The check is literally shared-token overlap (not grammatical head-noun
+extraction), and it is what keeps `search_repositories` and `search_documents`
+apart. Since 0.11.0 `AGT203` is only scored within the **same known client** (or
+when a client label is unknown): two tools from Cursor and Codex CLI never reach
+one model's list, so soft overlap between them is not flagged.
 
-It is a heuristic, and the docs say so. `AGT203` is a warning, not a verdict.
+Two normalisation guards: `AGT202` only fires when the **non-empty** normalised
+signatures match and the raw spellings differ — names that normalise to nothing
+(`a` vs `b`, `_` vs `-`) never collide, and an exact spelling cut off by a group
+cap never resurfaces as `AGT202` or `AGT203`.
+
+It is a heuristic, and the docs say so. `AGT203` is a warning about possible
+ambiguous selection, not a prediction of what a model will do.
 
 ## One client's `filesystem` is not another's
 
@@ -261,7 +277,26 @@ AGT204  Tool name 'read_file' exists in both 'Cursor' and 'Codex CLI'.
 
 Within one client the same name is still `AGT201` (error). When the client is
 unknown the strict answer wins: better to warn twice than to downgrade a real
-collision because a label was missing.
+collision because a label was missing. Soft overlap (`AGT203`) follows the same
+boundary since 0.11.0: two *known, different* clients are never compared, while
+an unknown client label keeps the conservative comparison.
+
+### One physical server declared by two clients
+
+The same command/URL can appear in several clients' configs. That is **one
+physical server with two owners**, not two servers and not "whichever config was
+read first":
+
+- It is probed **once** (identical launch identity: command, args, url, env,
+  headers, transport, cwd, env passthrough — compared exactly, case-sensitively).
+- It keeps **every** client label, so it shares a runtime context with each of
+  them. If `shared` is declared by Codex CLI *and* Cursor, and `extra` only by
+  Cursor, then `shared` vs `extra` is a real Cursor collision (`AGT201`, error) —
+  regardless of the order the configs were read in.
+- Only **disjoint** client sets stay `AGT204` (info). Partially overlapping sets
+  share a context and are treated as a real collision.
+- A physical server never conflicts with itself, and scope shadowing is resolved
+  per client *before* physical merging, so `AGT205` notes stay accurate.
 
 ## User config, project config, and which one wins
 
@@ -303,6 +338,59 @@ no-op.
 
 Commit the file. Regenerate it when you fix things, so the list only shrinks.
 
+**Upgrading to 0.11.0:** baseline files and their format (`version: 1`) remain
+compatible, and non-conflict fingerprints are unchanged (`AGT201` too). Three
+conflict rules changed fingerprint once, in 0.11.0, and are stable since:
+`AGT202` and `AGT204` because pair orientation is now canonical (`A <-> B` and
+`B <-> A` can no longer hash differently for the same pair), and `AGT203` because
+the message no longer claims random choice.
+
+Migration is explicit and manual — the tool never rewrites your baseline and never
+matches coarsely by rule id or tool name:
+
+1. Run `agentcheckup audit --baseline .agentcheckup-baseline.json` once after
+   upgrading. Entries whose fingerprint changed appear as *new* findings; that is
+   the safe direction (nothing new is silently hidden).
+2. Review that list. If the only differences are the orientation/wording fixes
+   above, refresh the file with `--write-baseline` and commit it.
+3. If a genuinely new problem appears, fix it instead of baselining it.
+
+### Config files that could not be read
+
+A corrupt or unreadable config is not an empty config. Each requested file gets a
+diagnostic (`ok`, `empty`, `not_found`, `permission_denied`, `encoding_error`,
+`invalid_json`, `invalid_toml`, `invalid_root`, `invalid_server_block`,
+`invalid_server_entry`, `invalid_field_type`, `tomllib_unavailable`,
+`read_error`), and the report carries `configs_requested`, `configs_loaded`,
+`configs_failed` and `config_diagnostics` next to — not instead of — server
+coverage:
+
+```console
+coverage: 1/1 server(s) inspected (100%), 0 unverified
+configs: 1/2 config(s) loaded (1 failed)
+conflict analysis: not applicable (fewer than 2 servers returned tools)
+config errors (not hidden by baseline):
+    invalid_json: explicit (…/b.json) — config is not valid JSON (line 1, column 2)
+
+  Grade A (provisional)   Score  90/100   2 info
+  Result: INCOMPLETE — limited coverage or partial analysis; score and grade above are provisional, not a final pass.
+  Why: 1 config file(s) failed to load or had invalid structure.
+```
+
+The good config is still audited. **Structurally invalid JSON/TOML content** is
+diagnosed too instead of being treated as empty: an MCP block that is not an
+object (`"mcpServers": []`, `"oops"`, `null` → `invalid_server_block`), a server
+declaration that is not an object (`"bad": "oops"` → `invalid_server_entry`), or a
+supported field with the wrong type (`command: []`, `url: {}` →
+`invalid_field_type`) never crashes the audit and never reaches process launch. In
+a file that mixes valid and invalid declarations, the valid servers are still
+checked while the file counts as failed; diagnostics name the server, field and
+expected/actual types, never raw values. Diagnostics never quote file contents,
+credentials or header values. Candidate paths that auto-discovery never found are
+not reported as broken. `--require-complete` fails (exit 1) on a config load or
+structure failure even with `--fail-on never`; in normal mode a config failure is
+non-zero unless you explicitly pass `--fail-on never`.
+
 ## Pick your clients
 
 ```bash
@@ -322,12 +410,14 @@ being careful about. `--dry-run` shows exactly what would be executed and stops:
 ```console
 $ agentcheckup audit --dry-run
 
-Would start 2 server(s) from 1 config(s):
+Would probe 2 server(s) from 1 config(s):
 
   files                python /opt/mcp/files.py
   github               npx -y @modelcontextprotocol/server-github --api-key <redacted>
 
 Nothing was executed.
+Re-run without --dry-run to probe them, or add --no-spawn to audit
+the configuration only.
 ```
 
 Credentials are masked, so the preview is safe to paste into an issue.
@@ -350,23 +440,111 @@ coverage: 2/3 server(s) inspected (67%), 1 unverified
 too. Findings from an unverified server are reported as `AGT105`, never as
 "nothing wrong found".
 
+### Server coverage is not conflict analysis completeness
+
+Three things are reported independently: whether tool lists were fetched
+(coverage), whether conflict analysis finished within its limits
+(`conflict_analysis`), and what a baseline withheld (`suppressed` — baselines
+only filter finding fingerprints and never hide truncation or coverage state).
+
+**When all servers are reachable but conflict analysis is partial** (real output
+on 20 synthetic servers with 800 overlapping tools under the default budget):
+
+```console
+coverage: 20/20 server(s) inspected (100%), 0 unverified
+conflict analysis: partial
+soft comparisons: 60,000 / 60,000
+note: additional tool overlaps may not have been evaluated (soft comparison budget reached).
+```
+
+Every server answered, so server coverage is 100%. The soft comparison budget
+still ran out, so `conflict_analysis.status` is `partial`, not `complete` — we do
+not invent a percentage of unexamined overlaps. You can raise `--max-soft-pairs`,
+fix the biggest groups so their names stop repeating, or pass `--require-complete`
+in strict CI to fail (exit code 1) whenever a config could not be read, a server is
+unverified/partial, or conflict analysis is `partial`/`disabled`.
+`--require-complete` is off by default, never changes scores, is **not** suppressed
+by `--fail-on never`, and is incompatible with `--no-spawn`/`--dry-run` (exit 2).
+
+### Incomplete results are provisional, never "Ship it"
+
+`No findings. Ship it.` is printed only for a complete audit with complete
+conflict analysis and nothing withheld by a baseline. Whenever config reading,
+server coverage, tool-list completeness or conflict analysis is incomplete, the
+grade is labelled `(provisional)` and an explicit `Result: INCOMPLETE` line lists
+why. A single-server audit (`not_applicable`) and a run whose findings were all
+baselined get their own wording instead of a clean bill of health. Unexecuted
+checks are never charged against your score as if they were config errors.
+
+JSON exposes `analysis_complete`, `provisional` and `completeness_reasons`; SARIF
+exposes `analysisComplete`, `provisional`, `configsRequested`, `configsLoaded`,
+`configsFailed` and `configDiagnostics` under `runs[0].properties`, so automation
+can gate on completeness without parsing prose.
+
+`conflict_analysis` is `complete` / `partial` / `disabled` (`--no-spawn` or
+`--max-soft-pairs 0`) / `not_applicable` (fewer than 2 servers returned tools).
+It also carries `soft_pair_budget`, `soft_pairs_scored`, `soft_analysis_enabled`,
+`soft_analysis_truncated`, `group_output_truncated` and `truncated_groups` in JSON
+(`runs[0].properties.conflictAnalysis` in SARIF). Completeness never fabricates a
+finding or changes default exit codes.
+
+Budget and group-limit guarantees (0.11.0+):
+
+- `max_pairs` counts **actual soft similarity scorings**. Cross-client, same-server
+  and already-grouped (`AGT201`/`AGT202`) pairs do not consume it. Negative values
+  raise `ValueError` in Python or exit 2 on the CLI. A separate **work budget**
+  (`max(8 * max_pairs, 4096)` bucket + candidate checks) bounds CPU and `seen`
+  memory; if it triggers, analysis is marked truncated with
+  `soft_truncation_reason: "work_budget"` rather than complete. Running out of
+  scorings is reported separately as `"scoring_budget"`.
+- Candidate generation is indexed by **client compatibility**: a known client only
+  visits its own server buckets plus unknown-ownership buckets, so tools spread
+  across many mutually disjoint clients cost O(n), not O(n²) bucket scans.
+  Measured on 8,000 such tools with `--max-soft-pairs 1`: 2.094 s → 0.063 s, with
+  zero bucket visits, zero candidate visits and zero scorings (there is genuinely
+  nothing comparable), and `status: complete` because nothing was skipped.
+- `ConflictAnalysisStats` reports `soft_bucket_visits`, `soft_candidate_visits`,
+  `soft_unique_candidates`, `soft_skipped_candidates`, `soft_findings_emitted`,
+  `soft_work_budget` and `soft_truncation_reason` alongside the scoring counters.
+- `MAX_PER_GROUP = 200` applies **per group and per rule**, so `AGT204` info never
+  starves `AGT201` errors and one saturated group never starves another group.
+  Exactly 200 findings with nothing left over is not reported as truncated.
+- Identical input tools under the same budget produce identical findings, order
+  and pair orientation regardless of list order or `PYTHONHASHSEED` (verified in
+  subprocess tests). Changing input tools or budget can change results.
+
 ## Does it scale?
 
 `detect_conflicts` groups by exact name and by normalised name, so hard
 collisions cost O(n) rather than O(n²). Only the soft-overlap phase enumerates
 pairs, from a token index, rarest tokens first, under a budget.
 
-Measured with `scripts/perf.py` on a synthetic manifest:
+Measured with `scripts/perf.py` on this repository (Windows, Python 3.12.7,
+tracemalloc enabled during timing as `perf.py` measures; both the 0.10.2 development
+snapshot and the 0.11.0 tree were measured on the same machine):
 
-| tools | pairs | old peak | now peak | now time | planted collision found |
-|---:|---:|---:|---:|---:|:--:|
-| 50 | 1,225 | 0 MiB | 0 MiB | 0.015 s | yes |
-| 200 | 19,900 | 1 MiB | 0 MiB | 0.186 s | yes |
-| 1,000 | 499,500 | 30 MiB | 5 MiB | 2.6 s | yes |
-| 5,000 | 12,497,500 | 763 MiB | 8 MiB | 2.7 s | yes |
+| tools | naive list(combinations) traced peak | 0.10.2 traced peak / time | 0.11.0 traced peak / time | planted collision found |
+|---:|---:|---:|---:|:--:|
+| 50 | 0 MiB | 0 MiB / 0.015 s | 0 MiB / 0.005 s | yes |
+| 200 | 1 MiB | 0 MiB / 0.202 s | 0 MiB / 0.040 s | yes |
+| 1,000 | 30 MiB | 5 MiB / 2.772 s | 6 MiB / 0.578 s | yes |
+| 5,000 | 763 MiB | 8 MiB / 2.795 s | 11 MiB / 0.680 s | yes |
 
-"old peak" is `list(combinations(refs, 2))` alone — what the first version
-allocated before filtering anything.
+"naive" is `list(combinations(refs, 2))` alone — what the first version allocated
+before filtering anything. Peak columns are **tracemalloc traced Python
+allocations**, not full process RSS.
+
+For adversarial shapes (single-server shared tokens, huge exact/normalised
+groups, multi-client mixes) `scripts/perf_matrix.py` runs each cell in an isolated
+subprocess with timeout and RSS watchdog and compares two source trees. In our
+0.11.0 run, the 0.10.2 code exceeded a 1 GiB RSS cap at 5,000–10,000 tools on
+single-server shared-token and large duplicate-name groups (at 1,000 duplicate-name
+tools it emitted 499,500 findings / 263 MiB traced peak), whereas 0.11.0 finished
+those same sizes in 0.007–0.29 s with 200 findings per group cap and <110 MiB peak
+RSS. Honest trade-off: where 0.10.2 wasted its budget on invalid candidates
+(e.g. multi-client mixes where it performed very few real scorings), 0.11.0 does
+the real configured scorings — so on a few such cells wall time is slightly higher
+than 0.10.2's mostly-idle run. Numbers depend on machine and input shape.
 
 ## How well does conflict detection work?
 
@@ -391,6 +569,25 @@ benchmark did not exist before 0.4.4; the earlier claim of "zero false positives
 came from running on 18 tools that contained no conflicts at all, which measured
 nothing. `tests/test_benchmark.py` fails the build if precision or recall drops
 below 0.90.
+
+A separate **synthetic** regression fixture
+(`tests/fixtures/conflict_regression_synthetic.json`, 36 pairs, all marked
+`synthetic: true`, labels unchanged from the original 44) covers multi-client
+context, normalisation, short names, CJK/mixed names and near-misses:
+
+- `python scripts/benchmark.py` — original 44 only (P 0.952 / R 1.000 / F1 0.976,
+  unchanged in 0.11.0; measured on Windows, Python 3.12.7).
+- `python scripts/benchmark.py --suite synthetic` — synthetic set.
+- `python scripts/benchmark.py --suite all` — original, synthetic, combined, and
+  separate pairwise-similarity vs multi-client-context subsets.
+
+Before vs after on those synthetic subsets (measured with `PYTHONPATH` isolated
+to each source tree): on the 6 multi-client context pairs precision went from
+0.667 (1 cross-client `AGT203` false positive) to 1.000; on the 30 pairwise
+synthetic cases precision went from 0.789 (4 false positives on single-character
+names `a`/`b`, `x`/`y`, `1`/`2`, `_`/`-`) to 1.000, with recall 1.000 throughout.
+These 36 fixtures are author-constructed, small, and not sampled from production
+users — 1.000 on them is not a claim about real-world accuracy.
 
 ## How the score works
 

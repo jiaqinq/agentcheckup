@@ -9,6 +9,216 @@ new ids, and removing a rule is a breaking change.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-24
+
+0.10.1 and 0.10.2 were intermediate development versions that were never
+published separately; their changes are included in this release.
+
+No rule IDs were renamed or removed; Python minimum stays 3.10; runtime
+dependencies stay zero.
+
+### Added
+
+- **Remote MCP inspection.** `agentcheckup scan --url <endpoint>` lints one remote
+  manifest without a config, matching `scan <file>` and `scan --cmd`, and takes
+  `--timeout` (default 30 seconds). Streamable HTTP introspection performs
+  `initialize`, then pages through `tools/list`, using only `urllib`.
+- **Transport-aware diagnostics.** Configs that declare `type: sse` (the
+  deprecated HTTP+SSE transport) are reported as `AGT105` with an explicit reason
+  instead of being sent a Streamable HTTP request that fails confusingly. `http`
+  and `streamable-http` are accepted; an absent `type` still defaults to
+  Streamable HTTP. `AGT105` hints now name the URL and headers for a remote
+  server, and the command for a stdio one. A new
+  [remote MCP servers](docs/remote-mcp-servers.md) page documents what is read,
+  how `headers` are handled, and what is deliberately not supported (legacy SSE,
+  interactive OAuth, custom trust stores).
+- **Structured configuration diagnostics.** `discovery.load_config()` returns a
+  `ConfigLoadResult` with a `ConfigDiagnostic` whose status is one of `ok`,
+  `empty`, `not_found`, `permission_denied`, `encoding_error`, `invalid_json`,
+  `invalid_toml`, `invalid_root`, `invalid_server_block`, `invalid_server_entry`,
+  `invalid_field_type`, `tomllib_unavailable` or `read_error`. Structural issues
+  carry an `issues` list with block/server/field and expected-vs-actual type
+  names — never raw values.
+- **Completeness fields.** Reports add `configs_requested`, `configs_loaded`,
+  `configs_failed`, `config_diagnostics`, `analysis_complete`, `provisional` and
+  `completeness_reasons` to JSON (and the equivalent properties to SARIF). Server
+  coverage semantics are unchanged.
+- `ServerConfig.cwd`, `ServerConfig.clients`, `ServerConfig.launch_identity` and
+  `ServerConfig.client_set`; `ToolRef.clients`; `StdioSession(cwd=...)`.
+- `analyze_conflicts(refs, *, threshold=0.55, max_pairs=60_000, soft_enabled=True)`
+  returning `(list[Conflict], ConflictAnalysisStats)`; `detect_conflicts(...)`
+  keeps its exact signature and `list[Conflict]` return type.
+- `ConflictAnalysisStats` (`soft_analysis_enabled`, `soft_pair_budget`,
+  `soft_pairs_scored`, `soft_analysis_truncated`, `group_output_truncated`,
+  `truncated_groups`, `status` in `complete` / `partial` / `disabled` /
+  `not_applicable`, plus work counters `soft_bucket_visits`,
+  `soft_candidate_visits`, `soft_unique_candidates`, `soft_skipped_candidates`,
+  `soft_findings_emitted`, `soft_work_budget` and `soft_truncation_reason` in
+  `scoring_budget` / `work_budget`):
+  - Text: `conflict analysis:`, `soft comparisons:` and `soft work:` lines (plus
+    explicit notes when the scoring budget, the work budget or group output is
+    truncated) printed independently of `coverage:`.
+  - JSON: additive top-level `conflict_analysis` field on audit reports (all
+    existing fields preserved; non-audit `scan`/`config` JSON unchanged).
+  - SARIF: `runs[0].properties.conflictAnalysis` metadata — no synthetic
+    vulnerability results are created.
+- CLI flags on `audit`: `--max-soft-pairs N` (default 60,000; `0` disables soft
+  scoring only; negative rejected with exit code 2) and `--require-complete`
+  (off by default; exits 1 with existing `EXIT_FINDINGS` when a config fails to
+  load or has invalid structure, a server is unverified/partial, or conflict
+  analysis is `partial`/`disabled`; incompatible with `--no-spawn`/`--dry-run`,
+  which exits 2). Both also work via the GitHub Action `args` input without
+  changing `action.yml`.
+- Synthetic regression fixture
+  (`tests/fixtures/conflict_regression_synthetic.json`, marked `synthetic: true`)
+  and `scripts/benchmark.py --suite {original,synthetic,all}` with `--json` and
+  separate pairwise-similarity vs multi-client-context metrics.
+- `scripts/perf_matrix.py`: subprocess-isolated performance/memory matrix with
+  wall-time timeout and RSS watchdog, measuring timing without tracemalloc and
+  peak Python traced memory separately, including client-compatibility scenarios
+  at 500–8,000 tools.
+
+### Changed
+
+- **Client ownership across shared servers.** Scope resolution now runs per
+  client on the declarations first, then identical launch specs are merged into
+  one physical server that keeps **all** client labels (`ServerConfig.clients`,
+  `ToolRef.clients`). Conflict context is decided by client-set intersection, so
+  a server shared by Codex CLI and Cursor really does collide with a
+  Cursor-only server; disjoint client sets stay `AGT204`; unknown ownership stays
+  conservative; a physical server never conflicts with itself and is still probed
+  once. Launch identity is exact and case-sensitive — `args` and `url` are no
+  longer lowercased — and includes `cwd`, transport and `env_vars`; identity
+  values are compared in-process only and never rendered.
+- **Deterministic instance keys.** Unique original names are reserved first,
+  duplicates take the next free `name#k`, and assignment order is deterministic
+  (launch identity, not input order). Keys are assigned once after scope
+  resolution, so tool data can never be re-keyed.
+- **Bounded conflict analysis.** `max_pairs` now bounds actual soft similarity
+  scorings, not entries in `seen`. Postings are indexed by client compatibility:
+  a known client only visits its own buckets plus unknown-ownership buckets, and
+  disjoint clients perform zero bucket/pair scans. A separate candidate work
+  budget `max(8 * max_pairs, 4096)` bounds bucket/candidate checks and `seen`
+  memory. The normalised-name phase iterates server slices structurally instead
+  of spinning over same-server pairs inside a quadratic inner loop. On the
+  synthetic 8,000-tool disjoint-client scenario with `--max-soft-pairs 1`,
+  evaluation dropped from about 2.1 s to about 0.06–0.08 s on Windows/Python
+  3.12; this is a workload-specific improvement, not a universal speedup, and
+  other scenarios pay a modest indexing overhead.
+- **Per-group output limits.** `MAX_PER_GROUP = 200` now applies per rule per
+  group, independently for `AGT201` and cross-client `AGT204` (and for `AGT202`
+  and `AGT204` in normalised groups). One huge group cannot starve other groups,
+  cross-client info cannot starve same-client errors, counting is by unique
+  emitted findings, and peek-one-ahead avoids false `truncated` at exactly 200
+  items.
+- **Incomplete audits are provisional.** Audit conclusions now follow config
+  completeness, server coverage, partial tool lists and conflict-analysis
+  status: incomplete results are labelled `Grade X (provisional)` with an
+  explicit `Result: INCOMPLETE` line and never print `Ship it` /
+  `Fully verified`. `not_applicable` (fewer than two servers) and
+  baseline-filtered clean runs get their own wording. Unexecuted checks are
+  never scored as user config errors. Baselines still only filter findings.
+- **`--require-complete`** now includes configuration load and structure failures
+  and is not suppressed by `--fail-on never`. In normal mode a config failure is
+  non-zero unless `--fail-on never` is passed explicitly.
+
+### Fixed
+
+- **Cross-client soft conflicts (AGT203).** Tools from two known, different
+  clients (for example Codex CLI and Cursor) are never scored for `AGT203`.
+  Previously soft candidates only filtered scopes in phase 3, so
+  `read_document` in Codex and `fetch_document` in Cursor produced a `WARNING`
+  although they never reach one model. Unknown client labels keep the
+  conservative comparison; cross-client exact/normalised names remain `AGT204`
+  (info); scope semantics (`AGT205`) and different-server collisions across
+  scopes are unchanged.
+- **Soft budget semantics (`max_pairs` / `--max-soft-pairs`).** `max_pairs=0`
+  now performs zero soft scorings while keeping exact and normalised conflicts
+  (previously it still scored one pair); negative values raise `ValueError` in
+  Python or exit 2 on the CLI. Same-server, cross-client, shadowed-scope and
+  already-grouped (`AGT201`/`AGT202`) pairs no longer consume the scoring budget
+  or get re-scored in phase 3. Previously 2,000 same-server tools sharing one
+  name token with `max_pairs=10` enumerated all ~2M pairs (0.525 s wall /
+  172.08 MiB traced peak on Python 3.12 Windows); incompatible buckets are now
+  never expanded and the work budget bounds the rest.
+- **Empty normalised signatures.** `by_signature` skips empty token sets, so
+  `a` vs `b`, `1` vs `2`, `_` vs `-` no longer emit `AGT202`. Identical spellings
+  still emit `AGT201`, and single-character CJK names (`中` vs `文`) still work.
+- **Determinism.** Refs are canonically ordered, equal-frequency tokens are
+  sorted with `(count, token)`, bucket iteration is sorted, and pair direction
+  and output tie-breaking are canonical. Results no longer depend on config read
+  order or `PYTHONHASHSEED`.
+- **AGT203 explanation wording.** The message no longer claims "the model picks
+  between them at random"; it says similar tool names and descriptions may make
+  tool selection ambiguous. The similarity formula itself was kept unchanged
+  after evaluating alternatives on the original 44 pairs and a separate frozen
+  synthetic set (last-token-only dropped original recall from 1.000 to 0.900; an
+  opposite-verb guard gave no measurable gain).
+- **Credentials in URLs and remote handshake edge cases.** Credentials are
+  masked wherever a URL is displayed: report sources (including `scan --url`),
+  failure reasons and `--dry-run` output (including positional URL arguments and
+  secret-looking `env` values). Query parameters and fragments whose names look
+  like tokens/keys/secrets and `user:password@host` are replaced with
+  `<redacted>`, including `;`-separated parameters, percent-encoded names,
+  duplicate parameters and camelCase/PascalCase/acronym/arbitrary-case names
+  (`accessToken`, `refreshToken`, `idToken`, `apiKey`, `APIKey`, `clientSecret`,
+  `authToken`, `bearerToken`, `sessionToken`, `privateKey`, `secretKey`,
+  `access-token`, …) while `monkey`, `keyboard`, `keyframe`, `tokenization`,
+  `page`, `limit`, `offset` and `model` stay readable. The unmasked URL is still
+  used for the request itself; dry-run starts no process and opens no socket.
+  Non-HTTP URL schemes are rejected with a clear reason; SSE replies whose
+  JSON-RPC `id` is a string are accepted; 401/403 failures say where to put the
+  credential (`headers`); loopback endpoints (`localhost`, `127.0.0.1`, `::1`)
+  bypass a system HTTP proxy.
+- **Unreadable configs are not empty configs.** `_load_json` previously
+  swallowed `OSError` / `JSONDecodeError` / `UnicodeDecodeError` and returned
+  `[]`, so a corrupt config plus a good one still reported
+  `Coverage 1/1 (100%)` and exit 0 under `--require-complete --fail-on never`.
+  Loading now returns structured diagnostics; diagnostics never quote file
+  contents or credentials, auto-discovered candidate paths that do not exist are
+  not reported as broken, and no module-level state is shared between audits
+  (`load_servers()` keeps its old signature and behaviour).
+- **Structurally invalid JSON/TOML content.** Valid JSON with a wrong shape (for
+  example `{"mcpServers": []}`, `{"mcpServers": "oops"}`,
+  `{"mcpServers": null}`, `{"mcpServers": {"bad": "oops"}}`,
+  `{"mcpServers": {"bad": {"command": ["oops"]}}}`,
+  `{"mcpServers": {"bad": {"url": {"test": 1}}}}`) was silently treated as
+  `empty`/`ok` or crashed with `TypeError: unhashable type` in
+  `ServerConfig.launch_identity`. Config loading now validates MCP block shapes,
+  server declarations and the field types this project actually reads
+  (`command`, `url`, `serverUrl`, `args`, `env`, `headers`, `env_vars`, `cwd`,
+  `transport`, `type`, `startup_timeout_sec`) across `mcpServers`/`servers`/
+  `mcp_servers`/`context_servers`, `mcp.servers`, `mcp.mcpServers`, the matching
+  `projects.<cwd>.mcpServers` entry and Codex TOML. Valid declarations in a mixed
+  file are still audited while the file counts as failed; invalid declarations
+  never enter launch identity, scope resolution, instance assignment or process
+  start. `ServerConfig.from_raw` no longer coerces malformed containers via
+  `str()`.
+- **Instance key collisions.** `fs, fs, fs#1` previously produced
+  `fs#1, fs#2, fs#1`, silently overwriting one server's tools; keys are now
+  unique and deterministic (see Changed).
+- **Isolation test collection.** The test-environment isolation assertion lived
+  in `tests/conftest.py`, which pytest does not collect; it now lives in
+  `tests/test_isolation.py` with checks for all home/config variables, subprocess
+  inheritance and the non-loopback socket guard. The four registry skips were
+  replaced by runtime severity assertions for AGT201–AGT204; no check was
+  deleted or weakened.
+
+### Compatibility and migration notes
+
+- Baseline files (`version: 1`) and `Finding.fingerprint` formula are unchanged,
+  and non-conflict fingerprints (tool rules, config rules, `AGT004`, `AGT105`,
+  `AGT205`) and `AGT201` are unchanged. Three conflict rules change fingerprint
+  once in 0.11.0: `AGT202` and `AGT204` because pair orientation is now
+  canonical, and `AGT203` because the message no longer claims random choice.
+  Old entries for those rules stop matching and surface as new findings —
+  nothing is matched coarsely by rule id or tool name, and no user baseline is
+  rewritten automatically. Review the new findings, then refresh once with
+  `--write-baseline`. See the migration steps in `README.md` and `docs/faq.md`.
+- `GitHub Action` inputs/outputs, `pyproject.toml` `requires-python`, default
+  scores and default exit codes are unchanged. Baseline suppression never
+  suppresses analysis status, coverage or configuration diagnostics.
+
 ## [0.10.0] - 2026-11-13
 
 ### Added — remote (URL) MCP servers are now actually checked

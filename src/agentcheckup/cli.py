@@ -7,11 +7,19 @@ import json
 import os
 import re
 import sys
+from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 
-from .discovery import ConfigLocation, discover, load_servers, resolve_scopes, take_toml_skips
+from .discovery import (  # noqa: F401 - load_servers re-exported for compatibility
+    ConfigLocation,
+    discover,
+    load_config,
+    load_servers,
+    resolve_scopes,
+)
 from .engine import Report, lint_audit, lint_servers, lint_tools
-from .http import HttpSession
+from .http import HttpSession, redact_url, sanitize_text, server_secret_values
 from .loader import LoadError, StdioSession, load_from_file, servers_from_config
 from .models import ServerConfig, Severity, Tool
 from .report import __version__, render_json, render_rule_list, render_sarif, render_text
@@ -64,6 +72,16 @@ def _add_output_flags(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Also write a SARIF report here. One run, three outputs.",
     )
+
+
+def _non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected a non-negative integer, got {value!r}") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(f"expected a non-negative integer, got {value!r}")
+    return parsed
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -131,11 +149,44 @@ def _build_parser() -> argparse.ArgumentParser:
             "executed. Implies --no-spawn."
         ),
     )
+    audit.add_argument(
+        "--max-soft-pairs",
+        dest="max_soft_pairs",
+        type=_non_negative_int,
+        default=60_000,
+        metavar="N",
+        help=(
+            "Budget for soft (AGT203) similarity scorings. 0 disables soft "
+            "scoring but keeps exact and normalised conflicts. Default: 60000."
+        ),
+    )
+    audit.add_argument(
+        "--require-complete",
+        dest="require_complete",
+        action="store_true",
+        help=(
+            "Fail (exit 1) if any server was unverified/partial or conflict "
+            "analysis was partial or disabled. Incompatible with --no-spawn/--dry-run."
+        ),
+    )
     _add_output_flags(audit)
 
-    scan = sub.add_parser("scan", help="Lint one tools/list manifest (file or live server).")
+    scan = sub.add_parser(
+        "scan", help="Lint one tools/list manifest (file, stdio command, or remote URL)."
+    )
     scan.add_argument("path", nargs="?", help="JSON file containing a tools array.")
     scan.add_argument("--cmd", dest="cmd", help="Spawn this stdio server and lint its live tools/list.")
+    scan.add_argument(
+        "--url",
+        dest="url",
+        help="Introspect this remote MCP endpoint over Streamable HTTP and lint its tools.",
+    )
+    scan.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Seconds to wait for a live --cmd or --url server. Default: 30.",
+    )
     _add_output_flags(scan)
 
     cfg = sub.add_parser("config", help="Audit a single client config file.")
@@ -257,53 +308,100 @@ def _exit_code(report: Report, fail_on: str, min_score: int | None) -> int:
 
 
 def _dedupe(servers: list[ServerConfig]) -> list[ServerConfig]:
-    """The same server is often declared in several configs.
+    """Merge identical physical launch specs while keeping ALL client ownerships.
 
-    Spawning it twice would double its tools and invent conflicts that do not
-    exist, so identity is the launch spec, not the name.
+    Identity is the exact, case-sensitive launch spec (command, args, url, env,
+    headers, transport, cwd, env passthrough). Two entries sharing a launch spec
+    describe the *same physical server*: it is probed once, but must belong to
+    every client that declared it rather than to whichever config was read first.
 
-    ``env`` is part of that spec. Two entries with the same command but different
-    environment variables can point at different backends; merging them dropped
-    one from the audit entirely. Values are compared in-process and never
-    rendered, so nothing secret is hashed, stored or printed.
+    ``env`` and ``headers`` are part of that spec. Values are compared only
+    in-process (never hashed into fingerprints, logged or rendered). ``args``
+    and ``url`` are deliberately NOT lowercased — paths, query values and CLI
+    arguments are case-sensitive.
     """
-    seen: set[tuple] = set()
-    out: list[ServerConfig] = []
+    groups: dict[tuple, list[ServerConfig]] = {}
     for server in servers:
-        key = (
-            (server.command or "").lower(),
-            tuple(a.lower() for a in server.args),
-            (server.url or "").lower(),
-            tuple(sorted(server.env.items())),
-            # Two remote entries can share a URL and still be different backends
-            # (different tokens). Compare headers in-process; never render them.
-            tuple(sorted(server.headers.items())),
+        groups.setdefault(server.launch_identity, []).append(server)
+
+    out: list[ServerConfig] = []
+    for _key, members in sorted(groups.items(), key=lambda kv: kv[0]):
+        ordered_members = sorted(
+            members,
+            key=lambda s: (
+                s.name,
+                s.client,
+                s.scope,
+                str(s.source or ""),
+                s.launch_identity,
+            ),
         )
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(server)
+        rep = replace(ordered_members[0])
+        known = sorted({m.client for m in ordered_members if m.client})
+        has_unknown = any(not m.client for m in ordered_members)
+        if has_unknown:
+            # Unknown client could load alongside anything: keep conservative
+            # empty client_set so unknown is never treated as disjoint.
+            rep.client = ""
+            rep.clients = frozenset()
+        else:
+            rep.client = known[0]
+            rep.clients = frozenset(known)
+        scopes = {m.scope for m in ordered_members}
+        rep.scope = next(iter(scopes)) if len(scopes) == 1 else ""
+        rep.instance = None
+        out.append(rep)
+
+    out.sort(
+        key=lambda s: (
+            s.name,
+            s.launch_identity,
+            tuple(sorted(s.clients)),
+            s.client,
+            s.scope,
+        )
+    )
     return out
 
 
 def _assign_instances(servers: list[ServerConfig]) -> None:
-    """Give every server a key that is unique within this run.
+    """Give every independent server a unique, deterministic instance key.
 
-    Names are only unique per config file. When two configs both declare
-    ``filesystem``, they get ``filesystem#1`` and ``filesystem#2`` so their tools
-    occupy separate slots and a collision between them is visible.
+    Original names that appear exactly once (e.g. a literal ``fs#1``) are
+    reserved FIRST and keep their plain name. Duplicate names then receive
+    ``name#k`` skipping every reserved or already-used key, in a deterministic
+    launch-identity order rather than input order — so renaming can never
+    overwrite another server's entry in ``tools_by_server``.
     """
-    counts: dict[str, int] = {}
-    for server in servers:
-        counts[server.name] = counts.get(server.name, 0) + 1
+    counts = Counter(server.name for server in servers)
+    reserved = {name for name, n in counts.items() if n == 1}
+    used: set[str] = set(reserved)
 
-    used: dict[str, int] = {}
-    for server in servers:
+    ordered = sorted(
+        servers,
+        key=lambda s: (
+            s.name,
+            s.launch_identity,
+            tuple(sorted(s.clients)),
+            s.client,
+            s.scope,
+            str(s.source or ""),
+        ),
+    )
+    for server in ordered:
         if counts[server.name] == 1:
             server.instance = server.name
+
+    next_idx: dict[str, int] = {}
+    for server in ordered:
+        if counts[server.name] == 1:
             continue
-        used[server.name] = used.get(server.name, 0) + 1
-        server.instance = f"{server.name}#{used[server.name]}"
+        k = next_idx.get(server.name, 1)
+        while f"{server.name}#{k}" in used:
+            k += 1
+        server.instance = f"{server.name}#{k}"
+        used.add(server.instance)
+        next_idx[server.name] = k + 1
 
 
 _SECRETISH = re.compile(r"(token|secret|password|passwd|api[_-]?key|credential|auth)", re.I)
@@ -345,6 +443,11 @@ def _redact(argv: list[str]) -> str:
             shown.append("<redacted>")
             redact_next = False
             continue
+        if "://" in text and not text.startswith("-"):
+            # A positional URL argument: mask credentials in its query/userinfo
+            # while keeping scheme/host/path readable.
+            shown.append(redact_url(text))
+            continue
         if _SECRETISH.search(text):
             if "=" in text:
                 key = text.split("=", 1)[0]
@@ -357,6 +460,19 @@ def _redact(argv: list[str]) -> str:
     return " ".join(shown)
 
 
+def _introspect_secrets(server: ServerConfig) -> list[str]:
+    """Known credential values for scrubbing failure text (never rendered)."""
+    secrets = server_secret_values(server.url, server.headers)
+    env_vals = [v for k, v in server.env.items() if _SECRETISH.search(k) and len(v) >= 4]
+    return sorted(set(secrets + env_vals), key=lambda s: (-len(s), s))
+
+
+def _scrub_failure(exc: Exception, secrets: list[str]) -> str:
+    lines = str(exc).splitlines()
+    reason = lines[0][:200] if lines else "server failed"
+    return sanitize_text(reason, secrets)
+
+
 def _introspect(
     server: ServerConfig, timeout: float
 ) -> tuple[list[Tool], str | None, str | None]:
@@ -365,23 +481,32 @@ def _introspect(
     A remote (``url``) server is introspected over HTTP; a stdio server is
     spawned. Returns ``(tools, failure_reason, partial_reason)`` — exactly one of
     ``tools`` (a list) or ``failure_reason`` is populated, so callers never have
-    to guess which.
+    to guess which. Internal connection URLs are passed through unchanged;
+    failure text is scrubbed of credentials before it can reach a report.
     """
+    secrets = _introspect_secrets(server)
     if not server.command and not server.url:
         return [], "server has neither command nor url", None
     if not server.command:
+        if server.transport in ("sse", "http+sse", "http-sse"):
+            return [], (
+                "legacy HTTP+SSE transport (type: sse) is not supported; "
+                "point the config at a Streamable HTTP endpoint"
+            ), None
         try:
             with HttpSession(server.url, timeout=timeout, headers=server.headers) as session:
                 tools = session.list_tools()
-        except LoadError as exc:
-            return [], str(exc).splitlines()[0][:200], None
+        except (LoadError, ValueError) as exc:
+            return [], _scrub_failure(exc, secrets), None
         return tools, None, session.partial_reason
     argv = [server.command, *server.args]
     try:
-        with StdioSession(argv, timeout=timeout, env=_child_env(server)) as session:
+        with StdioSession(
+            argv, timeout=timeout, env=_child_env(server), cwd=server.cwd
+        ) as session:
             tools = session.list_tools()
-    except LoadError as exc:
-        return [], str(exc).splitlines()[0][:200], None
+    except (LoadError, ValueError) as exc:
+        return [], _scrub_failure(exc, secrets), None
     return tools, None, session.partial_reason
 
 
@@ -407,9 +532,9 @@ def _run_audit(args: argparse.Namespace) -> int:
 
     for extra in args.config:
         path = Path(extra)
-        if not path.is_file():
-            print(f"agentcheckup: no such config file: {path}", file=sys.stderr)
-            return EXIT_USAGE
+        # A missing explicit config is a *visible load failure* (not_found), not
+        # a silent skip and not an immediate abort: the other configs still get
+        # audited, and --require-complete can see the failure in the report.
         configs.append(ConfigLocation("explicit", path, "explicit", "explicit"))
 
     if not configs:
@@ -422,33 +547,47 @@ def _run_audit(args: argparse.Namespace) -> int:
         )
         return EXIT_USAGE
 
-    servers: list[ServerConfig] = []
+    # Per-audit structured load results. No module-level state is consulted, so
+    # consecutive audits in one process cannot cross-contaminate diagnostics.
+    declarations: list[ServerConfig] = []
+    diagnostics: list[dict] = []
+    configs_loaded = 0
+    configs_failed = 0
     for location in configs:
-        servers.extend(
-            load_servers(
-                location.path,
-                location.label,
-                client=location.client,
-                scope=location.scope,
-            )
+        result = load_config(
+            location.path,
+            location.label,
+            client=location.client,
+            scope=location.scope,
         )
+        declarations.extend(result.servers)
+        diag = result.diagnostic
+        diagnostics.append(diag.as_dict())
+        if diag.ok:
+            configs_loaded += 1
+        else:
+            configs_failed += 1
+            print(
+                f"agentcheckup: could not read config {diag.label} ({diag.path}): "
+                f"{diag.status} — {diag.detail}",
+                file=sys.stderr,
+            )
 
-    for note in take_toml_skips():
-        print(f"agentcheckup: could not read TOML config {note}", file=sys.stderr)
-
-    servers = _dedupe(servers)
+    # Scope resolution happens on *declarations* (per client + name), before
+    # physical launch-spec merging, so a shadowed entry cannot be merged away
+    # together with the winner and the AGT205 note stays accurate.
+    kept, shadowed = resolve_scopes(declarations)
+    servers = _dedupe(kept)
+    # Instance keys are assigned once, after scope resolution, so tools fetched
+    # below are keyed by the final identity (no renumbering mismatch).
     _assign_instances(servers)
-    servers, shadowed = resolve_scopes(servers)
-    # Renumber: a server that was `filesystem#2` because a shadowed twin existed
-    # is the only one left, and should be reported under its own name.
-    _assign_instances(servers)
 
-    if not servers:
+    if not servers and configs_failed == 0:
         print("agentcheckup: configs found, but none declare an MCP server.", file=sys.stderr)
         return EXIT_USAGE
 
     if getattr(args, "dry_run", False):
-        print(f"Would probe {len(servers)} server(s) from {len(configs)} config(s):")
+        print(f"Would probe {len(servers)} server(s) from {configs_loaded} config(s):")
         print()
         for server in servers:
             if not server.command:
@@ -456,9 +595,11 @@ def _run_audit(args: argparse.Namespace) -> int:
                 if server.headers:
                     # Header *names* only: values are credentials.
                     headers = "  headers: " + ", ".join(sorted(server.headers))
-                print(f"  {server.name:20} (http) {server.url or ''}{headers}")
+                print(
+                    f"  {server.key:20} (http) {redact_url(server.url or '')}{headers}"
+                )
                 continue
-            print(f"  {server.name:20} {_redact([server.command, *server.args])}")
+            print(f"  {server.key:20} {_redact([server.command, *server.args])}")
         print()
         print("Nothing was executed.")
         print("Re-run without --dry-run to probe them, or add --no-spawn to audit")
@@ -500,12 +641,47 @@ def _run_audit(args: argparse.Namespace) -> int:
         source=f"{len(configs)} config(s)",
         partial=partial,
         shadowed=shadowed,
+        max_soft_pairs=getattr(args, "max_soft_pairs", 60_000),
+        soft_enabled=not args.no_spawn,
+        configs_requested=len(configs),
+        configs_loaded=configs_loaded,
+        configs_failed=configs_failed,
+        config_diagnostics=diagnostics,
+        scope_declarations=kept,
     )
     report = _apply_baseline(report, args)
     if report is None:
         return EXIT_USAGE
     _emit(report, args)
-    return _exit_code(report, args.fail_on, args.min_score)
+    code = _exit_code(report, args.fail_on, args.min_score)
+    if getattr(args, "require_complete", False) and _is_incomplete_for_strict(report):
+        print(
+            "agentcheckup: --require-complete: analysis is incomplete (a config "
+            "failed to load or had invalid structure, a server was unverified or "
+            "partial, or conflict analysis is partial/disabled).",
+            file=sys.stderr,
+        )
+        return EXIT_FINDINGS
+    if configs_failed and args.fail_on != "never" and code == EXIT_OK:
+        # A config we could not read is an audit failure even with no findings.
+        return EXIT_FINDINGS
+    return code
+
+
+def _is_incomplete_for_strict(report: Report) -> bool:
+    """Strict completeness for --require-complete.
+
+    Fails on unreadable config files, servers whose tool list was missing or cut
+    short, and partial or disabled conflict analysis. ``not_applicable`` is not a
+    failure when every configured server was inspected (e.g. a single-server
+    audit): there simply were no cross-server pairs to compare.
+    """
+    if report.configs_failed > 0:
+        return True
+    if report.servers_unverified > 0 or report.servers_partial > 0:
+        return True
+    ca = report.conflict_analysis
+    return ca is not None and ca.status in ("partial", "disabled")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -519,6 +695,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
+    if (
+        args.command == "audit"
+        and getattr(args, "require_complete", False)
+        and (args.no_spawn or args.dry_run)
+    ):
+        parser.error(
+            "--require-complete cannot be combined with --no-spawn or --dry-run "
+            "(neither inspects server tools)"
+        )
+
     if args.command == "rules":
         print(render_rule_list())
         return EXIT_OK
@@ -528,12 +714,16 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.command == "scan":
-            if bool(args.path) == bool(args.cmd):
-                parser.error("scan needs exactly one of: a JSON path, or --cmd")
+            if sum(1 for value in (args.path, args.cmd, args.url) if value) != 1:
+                parser.error("scan needs exactly one of: a JSON path, --cmd, or --url")
             if args.cmd:
                 with StdioSession(args.cmd) as session:
                     tools = session.list_tools()
-                report = lint_tools(tools, source=f"cmd: {args.cmd}")
+                report = lint_tools(tools, source=f"cmd: {sanitize_text(args.cmd)}")
+            elif args.url:
+                with HttpSession(args.url, timeout=args.timeout or 30.0) as session:
+                    tools = session.list_tools()
+                report = lint_tools(tools, source=f"url: {redact_url(args.url)}")
             else:
                 path = Path(args.path)
                 report = lint_tools(load_from_file(path), source=str(path))
@@ -541,7 +731,7 @@ def main(argv: list[str] | None = None) -> int:
             path = Path(args.path)
             report = lint_servers(servers_from_config(path), source=str(path))
     except LoadError as exc:
-        print(f"agentcheckup: {exc}", file=sys.stderr)
+        print(f"agentcheckup: {sanitize_text(str(exc))}", file=sys.stderr)
         return EXIT_USAGE
 
     report = _apply_baseline(report, args)
