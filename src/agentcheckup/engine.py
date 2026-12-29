@@ -14,6 +14,36 @@ from .models import Finding, ServerConfig, Severity, Tool, grade_for, score_find
 from .tokens import manifest_tokens
 
 
+@dataclass(frozen=True)
+class ServerTokenEstimate:
+    server: str
+    status: str
+    tool_count: int | None
+    estimated_tokens: int | None
+
+
+def _token_breakdown(
+    servers: list[ServerConfig],
+    tools_by_server: dict[str, list[Tool]],
+    partial: dict[str, str],
+) -> list[ServerTokenEstimate]:
+    """Use the same instance keys and already observed lists as the audit."""
+    rows = []
+    for server in servers:
+        key = server.key
+        label = sanitize_text(key, server_secret_values(server.url, server.headers))
+        tools = tools_by_server.get(key)
+        if tools is None:
+            rows.append(ServerTokenEstimate(label, "unverified", None, None))
+        else:
+            status = "partial" if key in partial else "complete"
+            rows.append(ServerTokenEstimate(label, status, len(tools), manifest_tokens(tools)))
+    # Keep verified empty manifests ahead of servers we could not measure.
+    return sorted(
+        rows, key=lambda r: (r.estimated_tokens is None, -(r.estimated_tokens or 0), r.server)
+    )
+
+
 @dataclass
 class Report:
     findings: list[Finding] = field(default_factory=list)
@@ -41,11 +71,26 @@ class Report:
     configs_loaded: int = 0
     configs_failed: int = 0
     config_diagnostics: list[dict[str, Any]] = field(default_factory=list)
+    token_breakdown: list[ServerTokenEstimate] | None = None
+    max_manifest_tokens: int | None = None
+
+    @property
+    def manifest_complete(self) -> bool:
+        """A conflict-analysis cutoff does not change which tools were read."""
+        return not (self.configs_failed or self.servers_unverified or self.servers_partial)
+
+    @property
+    def manifest_budget_status(self) -> str | None:
+        if self.max_manifest_tokens is None:
+            return None
+        if not self.manifest_complete:
+            return "incomplete"
+        return "exceeded" if self.tokens > self.max_manifest_tokens else "within_budget"
 
     @property
     def analysis_complete(self) -> bool:
         """Whether config reading, server verification and conflict analysis all finished."""
-        if self.configs_failed > 0 or self.servers_unverified > 0 or self.servers_partial > 0:
+        if not self.manifest_complete:
             return False
         ca = self.conflict_analysis
         if ca is None:
@@ -254,8 +299,16 @@ def lint_audit(
     configs_failed: int = 0,
     config_diagnostics: list[dict[str, Any]] | None = None,
     scope_declarations: list[ServerConfig] | None = None,
+    token_breakdown: bool = False,
+    max_manifest_tokens: int | None = None,
 ) -> Report:
     """The full check: config risk + per-server tool quality + cross-server conflicts."""
+    if max_manifest_tokens is not None and (
+        isinstance(max_manifest_tokens, bool)
+        or not isinstance(max_manifest_tokens, int)
+        or max_manifest_tokens < 0
+    ):
+        raise ValueError("max_manifest_tokens must be a non-negative integer")
     failures = failures or {}
     partial = partial or {}
     shadowed = shadowed or []
@@ -350,4 +403,8 @@ def lint_audit(
         configs_loaded=configs_loaded,
         configs_failed=configs_failed,
         config_diagnostics=list(config_diagnostics or []),
+        token_breakdown=(
+            _token_breakdown(servers, tools_by_server, partial) if token_breakdown else None
+        ),
+        max_manifest_tokens=max_manifest_tokens,
     )

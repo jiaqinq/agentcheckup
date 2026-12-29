@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import unicodedata
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -11,9 +12,9 @@ from . import rules as _rules
 from .conflicts import MAX_PER_GROUP
 from .engine import Report
 from .http import sanitize_text
-from .models import Finding, Severity
+from .models import INFO_CAP, Finding, Severity
 
-__version__ = "0.11.0"
+__version__ = "0.12.0"
 
 SARIF_LEVEL = {
     Severity.ERROR: "error",
@@ -207,19 +208,47 @@ def _completeness_notes(report: Report) -> list[str]:
     return notes
 
 
+def _manifest_lines(report: Report, verbose: bool) -> list[str]:
+    lines = []
+    if report.max_manifest_tokens is not None:
+        lines.append(
+            f"manifest budget: {report.manifest_budget_status} "
+            f"(limit {report.max_manifest_tokens:,} tokens)"
+        )
+    rows = report.token_breakdown
+    if rows:
+        lines.append("manifest tokens by server (estimated from observed tools):")
+        shown = rows if verbose else rows[:10]
+        for row in shown:
+            estimate = (
+                "unknown"
+                if row.estimated_tokens is None
+                else f"~{row.estimated_tokens:,} tokens, {row.tool_count} tool(s)"
+            )
+            lines.append(f"    {row.server!r}: {estimate} [{row.status}]")
+        if len(shown) < len(rows):
+            lines.append(f"    +{len(rows) - len(shown)} more (use --verbose for all servers)")
+        if sum(row.estimated_tokens or 0 for row in rows) != report.tokens:
+            lines.append("    Each estimate is rounded separately. The total uses one combined list.")
+    return lines
+
+
 def render_text(report: Report, verbose: bool = False) -> str:
     lines: list[str] = []
     if report.kind == "audit":
+        estimate = f"~{report.tokens:,} manifest tokens"
+        if not report.manifest_complete:
+            estimate = estimate + " (partial)" if report.servers_inspected else "manifest unknown"
         lines.append(
             f"agentcheckup {__version__}  |  {report.server_count} server(s)  |  "
-            f"{report.tool_count} tool(s)  |  ~{report.tokens:,} tokens per request"
+            f"{report.tool_count} tool(s)  |  {estimate}"
         )
     elif report.kind == "config":
         lines.append(f"agentcheckup {__version__}  |  {report.tool_count} server(s)")
     else:
         lines.append(
             f"agentcheckup {__version__}  |  {report.tool_count} tool(s)  |  "
-            f"~{report.tokens:,} tokens per request"
+            f"~{report.tokens:,} manifest tokens"
         )
     if report.source:
         lines.append(f"source: {report.source}")
@@ -243,6 +272,7 @@ def render_text(report: Report, verbose: bool = False) -> str:
         )
 
     lines.extend(_conflict_analysis_lines(report))
+    lines.extend(_manifest_lines(report, verbose))
 
     if report.configs_failed > 0:
         lines.append("config errors (not hidden by baseline):")
@@ -258,11 +288,14 @@ def render_text(report: Report, verbose: bool = False) -> str:
 
     counts = report.counts()
     summary = "  ".join(f"{counts[s.value]} {s.value}" for s in Severity if counts[s.value])
+    budget_failed = report.manifest_budget_status in ("exceeded", "incomplete")
+    if not summary:
+        summary = "no rule findings" if budget_failed else "clean"
     lines.append("")
     grade_label = f"{report.grade} (provisional)" if report.provisional else report.grade
     lines.append(
         f"  Grade {grade_label:<2}   Score {report.score:>3}/100   "
-        f"{summary if summary else 'clean'}"
+        f"{summary}"
     )
     notes = _completeness_notes(report)
     if report.provisional:
@@ -280,7 +313,9 @@ def render_text(report: Report, verbose: bool = False) -> str:
     lines.append("")
 
     if not report.findings:
-        if report.kind != "audit":
+        if budget_failed:
+            lines.append("  Manifest budget check failed.")
+        elif report.kind != "audit":
             lines.append("  No findings. Ship it.")
         elif report.suppressed:
             suffix = (
@@ -328,12 +363,30 @@ def render_text(report: Report, verbose: bool = False) -> str:
     if nudges:
         rules = len({f.rule for f in nudges})
         lines.append("")
-        lines.append(f"  NUDGES ({len(nudges)} across {rules} rule(s), no score impact)")
+        lines.append(
+            f"  NUDGES ({len(nudges)} across {rules} rule(s), "
+            f"penalty capped at {INFO_CAP} before scaling)"
+        )
         lines.extend(_nudge_lines(nudges))
 
     lines.append("")
     lines.append("  Rule docs: https://github.com/jiaqinq/agentcheckup#rules")
     return "\n".join(lines)
+
+
+def _manifest_fields(report: Report, *, sarif: bool = False) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    if report.token_breakdown is not None:
+        fields["tokenBreakdown" if sarif else "token_breakdown"] = [
+            asdict(row) for row in report.token_breakdown
+        ]
+    if report.max_manifest_tokens is not None:
+        fields["manifestBudget" if sarif else "manifest_budget"] = {
+            "limit": report.max_manifest_tokens,
+            "estimated_tokens": report.tokens,
+            "status": report.manifest_budget_status,
+        }
+    return fields
 
 
 def render_json(report: Report) -> str:
@@ -362,6 +415,7 @@ def render_json(report: Report) -> str:
     }
     if report.conflict_analysis is not None:
         payload["conflict_analysis"] = report.conflict_analysis.as_dict()
+    payload.update(_manifest_fields(report))
     return json.dumps(payload, indent=2, ensure_ascii=False)
 
 
@@ -457,6 +511,7 @@ def render_sarif(report: Report) -> str:
         properties["configDiagnostics"] = report.config_diagnostics
     if report.conflict_analysis is not None:
         properties["conflictAnalysis"] = report.conflict_analysis.as_dict()
+    properties.update(_manifest_fields(report, sarif=True))
     payload["runs"][0]["properties"] = properties
     return json.dumps(payload, indent=2, ensure_ascii=False)
 

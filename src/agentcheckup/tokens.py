@@ -52,11 +52,9 @@ def estimate_json_tokens(payload: Any) -> int:
 
 
 def manifest_tokens(tools: list[Any]) -> int:
-    """Estimate how many tokens the whole tool manifest costs in context.
-
-    This is the number an agent pays on *every* request, so it matters more
-    than any single description.
-    """
+    """Estimate the observed definitions. Clients may cache or select a subset."""
+    if not tools:
+        return 0  # No definitions to send. Do not charge for an empty JSON array.
     return estimate_json_tokens([t.raw if hasattr(t, "raw") else t for t in tools])
 
 

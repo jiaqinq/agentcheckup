@@ -1,8 +1,10 @@
 # agentcheckup
 
-**MCP tool conflict detector and config auditor for AI agents.** One command reads
-the MCP configs you already have, starts the servers they declare, and tells you
-where two of them collide — before your agent picks the wrong tool.
+**MCP tool conflict detector and config auditor for AI agents.** Check for
+name collisions, overlapping descriptions, risky settings and tool-manifest
+token overhead across the MCP servers your clients use.
+
+[简体中文](README.zh-CN.md)
 
 > **Not the npm package.** There is an unrelated `agentcheckup` on npm — Node.js,
 > different author, different job (it inspects what each coding agent loads from a
@@ -16,36 +18,32 @@ where two of them collide — before your agent picks the wrong tool.
 
 ```bash
 pip install agentcheckup
-agentcheckup
+agentcheckup audit --dry-run
 ```
 
-```console
-agentcheckup 0.11.0  |  2 server(s)  |  4 tool(s)  |  ~442 tokens per request
-source: 1 config(s)
-coverage: 2/2 server(s) inspected (100%), 0 unverified
-conflict analysis: complete
-soft comparisons: 0 / 60,000
+Review the commands and remote URLs in the preview. Running `agentcheckup`
+without flags starts configured stdio servers and contacts remote endpoints.
+Use `agentcheckup --no-spawn` to check settings without probing servers.
 
+The [sample config](tests/fixtures/ci_config.json) declares two mock servers.
+From the repository root, `agentcheckup audit --no-discover --config tests/fixtures/ci_config.json`
+runs just those fixtures. Both offer `read_file`, so this example exits 1.
+Here is an excerpt from the report.
+
+```console
   Grade B    Score  88/100   1 error
 
   CONFLICTS (1)
     AGT201  Tool name 'read_file' is exposed by both 'files' and 'git'.  [files/read_file <-> git/read_file]
-            fix: Two servers expose the same name and clients resolve that differently, so the same call can reach either one. Rename one, or use a gateway that prefixes.
-
-
-  Rule docs: https://github.com/jiaqinq/agentcheckup#rules
 ```
-
-That output is from two mock servers committed under `tests/fixtures/`, not from a
-user's machine — run `agentcheckup` yourself for your own numbers.
 
 ## What it does
 
 | | |
 |---|---|
-| **Cross-server conflicts** | The same tool name in two servers (`AGT201`), the same name once normalised (`AGT202`), overlapping descriptions (`AGT203`), the same name in two *different clients* (`AGT204`), and the same server at two *scopes* of one client (`AGT205`). The last two are informational: neither is a collision you can fix by renaming a tool. |
+| **Cross-server conflicts** | Exact tool names (`AGT201`), normalised names (`AGT202`) and possible ambiguity from similar names and descriptions (`AGT203`). Informational findings cover matching names across disjoint clients (`AGT204`) and repeated server names across scopes of a client (`AGT205`). |
 | **MCP config risks** | Unpinned `npx`/`uvx` packages, plaintext credentials, filesystem servers rooted at a volume root, shell wrapping, permission-bypass flags, prompt injection hidden in tool descriptions. |
-| **Tool-manifest overhead** | A rough token cost for the manifest your agent re-sends on every request. An estimate from the schemas, not a billed figure. |
+| **Tool-manifest overhead** | Estimated tokens for the combined tool definitions the audit collected. Actual usage depends on which tools the client sends and the model's tokenizer. |
 | **Remote servers** | `url` servers are introspected over Streamable HTTP (JSON or SSE), not skipped, so their tools take part in conflict detection. See [remote MCP servers](docs/remote-mcp-servers.md). |
 | **Bounded conflict analysis** | Soft scoring is capped by `--max-soft-pairs` (default 60,000 real scorings, not candidate tuples) and candidate generation by a separate work budget; each conflict group has its own per-rule 200-finding cap; cross-client soft overlap is not flagged; `conflict_analysis.status` reports `complete` / `partial` / `disabled` / `not_applicable` separately from server coverage, with explicit truncation reasons. |
 | **CI integration** | `--format sarif`, `--fail-on`, `--min-score`, `--baseline`, `--require-complete`, and a GitHub Action. |
@@ -59,8 +57,9 @@ Codex CLI, VS Code, Windsurf, Zed, Continue, Cline, Roo Code or Kilo Code — an
 have hit a moment where the agent called the wrong tool and nothing in the logs
 explained why.
 
-If you run a single server, there is nothing here for you: one server cannot
-collide with itself.
+With a single server, you can still check its settings, inspect its tool schemas
+and estimate manifest size. Cross-server comparisons need tools from at least
+two servers.
 
 ## How it differs from an MCP protocol validator
 
@@ -80,7 +79,7 @@ to be.
 
 | | |
 |---|---|
-| [Detecting MCP tool name conflicts](docs/mcp-tool-conflict-detection.md) | What a conflict is, the four rule ids, and the normalisation rules |
+| [Detecting MCP tool name conflicts](docs/mcp-tool-conflict-detection.md) | Conflict types and normalisation rules |
 | [Auditing MCP server configuration](docs/mcp-configuration-auditing.md) | Every client it finds, the config rules, and what "audit" does not mean |
 | [Remote MCP servers](docs/remote-mcp-servers.md) | Streamable HTTP, `headers`, and what is deliberately not supported |
 | [Tool manifest token cost](docs/mcp-tool-manifest-token-cost.md) | How the estimate is produced, and why it is not a bill |
@@ -99,45 +98,36 @@ agentcheckup audit --dry-run
 agentcheckup
 ```
 
-`--dry-run` prints the command line for every server that *would* be started and
-exits without executing anything — credentials masked. `--no-spawn` goes further:
-it audits the configuration and never starts anything, at the cost of no tool or
-conflict findings. `agentcheckup` on its own starts the servers, because
-`tools/list` is how a tool manifest is obtained.
+`--dry-run` previews commands and endpoints without probing any servers.
+`--no-spawn` checks the configuration, including scope overlaps (`AGT205`).
+Tool checks and cross-server tool comparisons need the manifests returned by
+`tools/list`.
 
 ## Why cross-server
 
-Two servers cannot see each other. Your model can: it receives one flat list with
-every tool from every server, and has no way to know that `files.read_file` and
-`git.read_file` are different things.
+When a client combines tools from several servers, each manifest may look
+reasonable on its own. Three issues are easier to spot in the combined list.
 
-Three failure modes follow. Most scanners I looked at examine one server at a
-time, so none of them see any of these:
+**1. Name collisions.** Two servers can both offer `read_file`. A client might
+prefix the names or keep just one definition. Check how your client resolves
+the name before renaming tools.
 
-**1. Hard collision.** Two servers expose the same tool name. What a client does
-about that varies — some keep one and drop the other, some namespace them — but
-the outcome is decided by your config rather than by you. If one disappears, you
-get to debug "why won't it read the file" while the agent is calling the other.
+**2. Soft overlap.** Tools with similar names and descriptions may be hard to
+distinguish. `AGT203` suggests where to clarify when each tool should be used.
 
-**2. Soft collision.** Two tools with different names and near-identical
-descriptions. The model has to choose from text alone, so the choice is not
-predictable from your config. That looks like model flakiness and is not.
-
-**3. Context tax.** An agent re-sends the full tool manifest on **every** request.
-A handful of servers with long descriptions is thousands of tokens before the user
-says anything. It is rarely budgeted for because it is rarely measured.
-
-`agentcheckup` looks at all three at once, from the configs you already have.
+**3. Context cost.** Long descriptions and parameter schemas add up when a
+client sends a full manifest. The estimate covers the combined list, which may
+span several clients. Any one request can include a different subset.
 
 ## What it checks
 
 | Layer | Question it answers | Rules |
 |---|---|---|
-| **Conflicts** | Could my agent pick the wrong tool? | AGT201–AGT205 |
-| **Risks** | Is my setup unsafe? | AGT001–AGT108 |
-| **Budget** | What does my manifest cost per request? | reported on every run |
+| **Conflicts** | Which names, descriptions or scopes overlap? | AGT201–AGT205 |
+| **Tool and config checks** | Which schemas, descriptions or settings need review? | AGT001–AGT044, AGT101–AGT108 |
+| **Budget** | How many tokens might the collected manifest occupy? | Estimated for tool manifests |
 
-38 rules in total. Full reference: [docs/rules.md](docs/rules.md).
+See the [rule reference](docs/rules.md) for all 38 rules.
 
 ## Install
 
@@ -147,11 +137,9 @@ pip install agentcheckup
 uvx agentcheckup
 ```
 
-Python 3.10+. **Zero runtime dependencies** — no SDK, no tokenizer, no embeddings.
-It reads JSON, starts stdio servers, and speaks `initialize`/`tools/list` to the
-remote URLs your config declares. No telemetry, no upload, no third-party API.
-It does contact the servers you configured; those can do whatever they were
-written to do, which is why `--dry-run` and `--no-spawn` exist.
+Python 3.10+. **Zero runtime dependencies.** For Codex TOML configs, use
+Python 3.11+ so the standard library includes `tomllib`. Python 3.10 reports
+`tomllib_unavailable` for those files. JSON configs work on both.
 
 ## Usage
 
@@ -161,27 +149,48 @@ written to do, which is why `--dry-run` and `--no-spawn` exist.
 agentcheckup
 ```
 
-Finds your configs automatically — 26 known locations across Claude Desktop,
-Claude Code (including its per-project `mcpServers`), Cursor, VS Code, Cline,
-Roo Code, Kilo Code, Windsurf, Zed, Codex CLI and Continue, plus project-local
-`.mcp.json` / `.cursor/mcp.json` / `.vscode/mcp.json` — starts each server,
-collects its tools, and reports.
+The default `audit` command checks 26 candidate locations across Claude Desktop,
+Claude Code (including per-project `mcpServers`), Cursor, VS Code, VSCodium, Cline,
+Roo Code, Kilo Code, Windsurf, Zed, Codex CLI and Continue, including
+`.mcp.json`, `.cursor/mcp.json` and `.vscode/mcp.json` in the current directory.
+It resolves scopes and deduplicates launch configurations before starting stdio
+processes and querying remote Streamable HTTP endpoints for their tools.
 
-Servers that fail to start are reported as `AGT105` and skipped, not fatal. A
-broken server should not stop you auditing the other four.
+A failed or partial tool listing produces `AGT105`. The audit continues with
+the available tools and marks the result provisional.
 
 ### Common flags
 
 ```bash
 agentcheckup --no-spawn          # configs only, no processes started
 agentcheckup --config path.json  # add a config the discovery missed
-agentcheckup --no-discover       # audit only what you passed with --config
+agentcheckup --no-discover --config path.json  # audit only this config
 agentcheckup --timeout 40        # slow server? give it longer
 agentcheckup --format json       # machine-readable
 agentcheckup --fail-on warning   # CI gate
 agentcheckup --max-soft-pairs 200000  # raise soft AGT203 scoring budget (0 disables soft only)
-agentcheckup --require-complete  # CI strict mode: exit 1 if tools or conflict analysis incomplete
+agentcheckup --require-complete  # fail for incomplete configs, tool lists or analysis
 ```
+
+### Which server contributes the most tokens? (0.12.0)
+
+From the repository root with this checkout installed in an isolated environment,
+run the two bundled mock servers without reading any client configuration.
+
+```bash
+agentcheckup audit --no-discover --config tests/fixtures/ci_config.json --token-breakdown --max-manifest-tokens 450 --fail-on never
+```
+
+The combined list is about 442 tokens. The two lists are estimated separately
+at 228 and 215 tokens. Independent rounding and JSON delimiters can affect the
+sum. The budget uses the combined list. Clients may send only a subset.
+
+`--token-breakdown` ranks the first ten servers in text output. Use `--verbose`
+for all rows. JSON and SARIF include all rows. No additional probes are made.
+`--max-manifest-tokens N` exits 1 if the combined estimate exceeds N or any
+configuration or tool list was incomplete, even with `--fail-on never`. That
+flag silences the mock collision for this example. See the
+[budget and output reference](docs/mcp-tool-manifest-token-cost.md).
 
 ### One server at a time
 
@@ -199,7 +208,7 @@ A quick way to keep a manifest from regressing, and the version you pin is
 the version you run — the action installs from its own checkout.
 
 ```yaml
-- uses: jiaqinq/agentcheckup@v0.9.0
+- uses: jiaqinq/agentcheckup@v0.12.0
   with:
     config: .mcp.json
     fail-on: warning
@@ -213,7 +222,7 @@ Full reference, including SARIF upload and score gates: [docs/github-action.md](
 - name: Diagnose agent setup
   run: |
     pip install agentcheckup
-    agentcheckup --no-spawn --fail-on warning
+    agentcheckup --no-discover --config .mcp.json --no-spawn --fail-on warning
 ```
 
 For GitHub code scanning, emit SARIF:
@@ -231,14 +240,16 @@ One run can produce all three outputs:
 agentcheckup --format text --json-out report.json --sarif-out report.sarif
 ```
 
-Exit codes: `0` clean, `1` findings at or above `--fail-on`, `2` usage/load error.
+Exit code `0` means the configured checks passed. A report can still contain
+warnings or be incomplete. Code `1` means a severity threshold (default
+`error`), score gate, manifest budget or completeness check failed. An audit also fails on
+configuration errors unless `--fail-on never` applies. Code `2` covers usage
+and input errors, such as a missing scan file.
 
 ## How conflicts are detected
 
-No embeddings, no model, no hosted service — because a linter that needs a 200MB wheel
-is a linter that stops running on a plane.
-
-Each tool pair across servers is scored on two signals:
+The comparison runs locally. Exact and normalised names are grouped first.
+For the remaining soft-overlap candidates, two signals contribute to the score.
 
 - **name overlap** — normalised token Jaccard (`read_files` ≡ `read_file`)
 - **description overlap** — token Jaccard over stopword-stripped, plural-stemmed words
@@ -248,13 +259,12 @@ than by a segmenter, because a segmenter is a dependency. It is cruder than a re
 word split, but without it every Chinese description produced an empty token set
 and two Chinese tools could never be compared at all.
 
-A soft-overlap pair (`AGT203`) is flagged when the names share **at least one name
-token** and either descriptions overlap ≥ 65% or the blended score clears 0.55.
-The check is literally shared-token overlap (not grammatical head-noun
-extraction), and it is what keeps `search_repositories` and `search_documents`
-apart. Since 0.11.0 `AGT203` is only scored within the **same known client** (or
-when a client label is unknown): two tools from Cursor and Codex CLI never reach
-one model's list, so soft overlap between them is not flagged.
+For `AGT203`, the two names must share **at least one normalised token**.
+The default thresholds are a description overlap of at least 65% or a blended
+score of at least 0.55 (`0.45 × name + 0.55 × description`, rounded to three
+decimals). For example, `read_file` and `write_file` both contain `file`, so
+the description matters. Disjoint known client sets skip this check. Unknown
+client ownership keeps the comparison enabled.
 
 Two normalisation guards: `AGT202` only fires when the **non-empty** normalised
 signatures match and the raw spellings differ — names that normalise to nothing
@@ -264,57 +274,40 @@ cap never resurfaces as `AGT202` or `AGT203`.
 It is a heuristic, and the docs say so. `AGT203` is a warning about possible
 ambiguous selection, not a prediction of what a model will do.
 
-## One client's `filesystem` is not another's
+## Which clients can see both tools?
 
-Cursor and Codex each load only their own config. Two servers with the same name
-in different clients are not an unreachable duplicate — nothing ever loads both
-lists at once — so that case is reported as information, not as an error:
+A matching tool name on two servers owned by disjoint sets of clients produces
+an informational `AGT204`. For example, Cursor and Codex CLI can each have a
+`read_file` tool in independent configurations.
 
-```
-AGT204  Tool name 'read_file' exists in both 'Cursor' and 'Codex CLI'.
-        Separate clients, separate configs: they are never loaded together.
-```
-
-Within one client the same name is still `AGT201` (error). When the client is
-unknown the strict answer wins: better to warn twice than to downgrade a real
-collision because a label was missing. Soft overlap (`AGT203`) follows the same
-boundary since 0.11.0: two *known, different* clients are never compared, while
-an unknown client label keeps the conservative comparison.
+If two different servers in the same client expose the same tool name, the
+audit reports `AGT201` (error). It uses the same conservative rule when client
+ownership is unknown.
 
 ### One physical server declared by two clients
 
-The same command/URL can appear in several clients' configs. That is **one
-physical server with two owners**, not two servers and not "whichever config was
-read first":
+If several clients declare a server with an identical launch configuration,
+the audit combines those declarations while preserving each client label.
 
 - It is probed **once** (identical launch identity: command, args, url, env,
   headers, transport, cwd, env passthrough — compared exactly, case-sensitively).
 - It keeps **every** client label, so it shares a runtime context with each of
   them. If `shared` is declared by Codex CLI *and* Cursor, and `extra` only by
-  Cursor, then `shared` vs `extra` is a real Cursor collision (`AGT201`, error) —
+  Cursor, a tool name exposed by both servers in Cursor triggers `AGT201`
   regardless of the order the configs were read in.
-- Only **disjoint** client sets stay `AGT204` (info). Partially overlapping sets
-  share a context and are treated as a real collision.
+- Matching tool names with **disjoint** known client sets produce `AGT204`
+  (info). A shared client brings both tools into the same context.
 - A physical server never conflicts with itself, and scope shadowing is resolved
   per client *before* physical merging, so `AGT205` notes stay accurate.
 
 ## User config, project config, and which one wins
 
-A client with both a user-level and a project-level config can name the same
-server in each. That is one client at two scopes, not two clients:
-
-```
-AGT205  Server 'filesystem' at user scope is shadowed by the project-scope
-        definition in Claude Code: only one is loaded.
-```
-
-Claude Code documents the order (Local > Project > User) and is resolved
-automatically — the losing entry is dropped before the manifest is built. Cursor
-and VS Code read both files but document no rule for a duplicate name, so that
-case is reported as a note rather than guessed at.
-
-`~/.claude.json` also carries per-project entries; only the one matching the
-current directory is loaded, because that is the only one Claude Code would load.
+A client can define a server name at both user and project scope. The
+audit reports `AGT205` and, for Claude Code, applies the order Local >
+Project > User before fetching tools. Only the `~/.claude.json` per-project
+entry matching the current directory participates. For clients without a
+precedence rule in AgentCheckup, the audit flags the overlap and leaves
+the choice to the client.
 
 ## Adopting it on an existing project
 
@@ -397,15 +390,14 @@ non-zero unless you explicitly pass `--fail-on never`.
 agentcheckup audit --client cursor --client codex
 ```
 
-Repeatable, case-insensitive substring against the discovered client labels. An
-unmatched name exits 2 rather than printing an empty report — "found nothing" and
-"you typed it wrong" should not look alike.
+`--client` matches discovered config labels by case-insensitive substring.
+Repeated options select the union of matches. With no matches and no explicit
+`--config`, the command exits 2.
 
 ## Look before it runs
 
-`audit` starts every server in your config to read its tool list. That is what
-makes cross-server conflict detection possible, and it is also the part worth
-being careful about. `--dry-run` shows exactly what would be executed and stops:
+Before running an audit, preview the selected commands and remote URLs
+with `--dry-run`.
 
 ```console
 $ agentcheckup audit --dry-run
@@ -420,9 +412,9 @@ Re-run without --dry-run to probe them, or add --no-spawn to audit
 the configuration only.
 ```
 
-Credentials are masked, so the preview is safe to paste into an issue.
-`--no-spawn` goes further: it audits the configuration and never starts anything,
-at the cost of no tool or conflict findings.
+The preview masks recognised credentials. Check the remaining arguments,
+paths and hostnames before sharing it. `--no-spawn` checks the configuration
+without starting processes or contacting remote endpoints.
 
 `--probe` is the explicit "yes, start them" acknowledgement. It does not change
 what runs today; it exists so that requiring it later is a documented migration
@@ -442,19 +434,17 @@ too. Findings from an unverified server are reported as `AGT105`, never as
 
 ### Server coverage is not conflict analysis completeness
 
-Three things are reported independently: whether tool lists were fetched
-(coverage), whether conflict analysis finished within its limits
-(`conflict_analysis`), and what a baseline withheld (`suppressed` — baselines
-only filter finding fingerprints and never hide truncation or coverage state).
+The audit reports config loading, server coverage, conflict analysis and
+baseline suppression separately. A baseline filters matching findings only.
+It cannot hide an unreadable config, a partial tool list or truncated analysis.
 
-**When all servers are reachable but conflict analysis is partial** (real output
-on 20 synthetic servers with 800 overlapping tools under the default budget):
+An excerpt from a synthetic audit with 20 servers and 800 overlapping tools
+illustrates the difference.
 
 ```console
 coverage: 20/20 server(s) inspected (100%), 0 unverified
 conflict analysis: partial
 soft comparisons: 60,000 / 60,000
-note: additional tool overlaps may not have been evaluated (soft comparison budget reached).
 ```
 
 Every server answered, so server coverage is 100%. The soft comparison budget
@@ -468,13 +458,13 @@ by `--fail-on never`, and is incompatible with `--no-spawn`/`--dry-run` (exit 2)
 
 ### Incomplete results are provisional, never "Ship it"
 
-`No findings. Ship it.` is printed only for a complete audit with complete
-conflict analysis and nothing withheld by a baseline. Whenever config reading,
+For `audit`, `No findings. Ship it.` requires a complete audit with complete
+conflict analysis, no findings and nothing withheld by a baseline. Whenever config reading,
 server coverage, tool-list completeness or conflict analysis is incomplete, the
 grade is labelled `(provisional)` and an explicit `Result: INCOMPLETE` line lists
 why. A single-server audit (`not_applicable`) and a run whose findings were all
-baselined get their own wording instead of a clean bill of health. Unexecuted
-checks are never charged against your score as if they were config errors.
+baselined get their own wording. Completeness itself has no score penalty.
+Individual findings, including `AGT105`, still count toward the score.
 
 JSON exposes `analysis_complete`, `provisional` and `completeness_reasons`; SARIF
 exposes `analysisComplete`, `provisional`, `configsRequested`, `configsLoaded`,
@@ -515,9 +505,9 @@ Budget and group-limit guarantees (0.11.0+):
 
 ## Does it scale?
 
-`detect_conflicts` groups by exact name and by normalised name, so hard
-collisions cost O(n) rather than O(n²). Only the soft-overlap phase enumerates
-pairs, from a token index, rarest tokens first, under a budget.
+`detect_conflicts` groups tools by exact and normalised name and checks
+pairs within matching groups. Soft overlap uses an index of name tokens and
+visits rarer tokens first, subject to the scoring and work budgets.
 
 Measured with `scripts/perf.py` on this repository (Windows, Python 3.12.7,
 tracemalloc enabled during timing as `perf.py` measures; both the 0.10.2 development
@@ -548,9 +538,9 @@ than 0.10.2's mostly-idle run. Numbers depend on machine and input shape.
 
 ## How well does conflict detection work?
 
-Measured, not asserted. `tests/fixtures/collision_benchmark.json` holds 44
-hand-labelled tool pairs — 20 that should be flagged, 24 that should not — and
-`scripts/benchmark.py` scores the detector against them:
+The author labelled 44 tool pairs in
+[the regression fixture](tests/fixtures/collision_benchmark.json). Running
+`python scripts/benchmark.py` on 0.11.0 gave the following results.
 
 | | value |
 |---|---|
@@ -559,16 +549,10 @@ hand-labelled tool pairs — 20 that should be flagged, 24 that should not — a
 | recall | **1.000** |
 | F1 | 0.976 |
 
-The one disagreement is a pair like `lookup_contact` / `lookup_user` with
-near-identical descriptions: the detector flags it, the label says it should not.
-That is arguably the detector being right and the label being strict.
-
-Two honest caveats. The labels are the author's, not users' — the criterion was
-"would a model picking the wrong one get a materially different result". And this
-benchmark did not exist before 0.4.4; the earlier claim of "zero false positives"
-came from running on 18 tools that contained no conflicts at all, which measured
-nothing. `tests/test_benchmark.py` fails the build if precision or recall drops
-below 0.90.
+The one false positive was `n17`. The descriptions of `lookup_contact` and
+`lookup_user` share almost all their words, but the tools query different
+objects. The labels reflect the author's judgement. `tests/test_benchmark.py`
+fails the build if precision or recall drops below 0.90.
 
 A separate **synthetic** regression fixture
 (`tests/fixtures/conflict_regression_synthetic.json`, 36 pairs, all marked
@@ -591,38 +575,32 @@ users — 1.000 on them is not a claim about real-world accuracy.
 
 ## How the score works
 
-Most linters fail here: a rule that fires on 18 of 18 tools is a *preference*,
-not a defect, and charging one point each scores the official MCP servers 0/100.
-That number is useless, so the model is calibrated instead of invented:
+The score uses the findings left after baseline filtering. Each `error`
+costs 10 penalty points, each `warning` costs 3, and each `info` costs 1
+with a combined cap of 10 for all info findings.
 
-| Severity | Cost | Why |
-|---|---|---|
-| `error` | 10 | breaks a run, or endangers the host |
-| `warning` | 3 | likely to cause wrong behaviour |
-| `info` | 1, **capped at 10 total** | a human should decide |
+```text
+penalty = 10 × errors + 3 × warnings + min(infos, 10)
+budget  = 20 × max(count, 1)
+score   = round(100 × max(0, 1 − penalty / budget))
+```
 
-Budget is **20 points per tool**, so a 200-tool manifest is not punished for
-being large, and a 4-tool manifest with one hard collision is not let off easy.
+For `audit` and `scan`, `count` is the number of collected tools. For
+`config` it is the number of servers. An audit with `--no-spawn` collects no
+tools, so its budget is 20. In the example above, one error across four tools
+costs 10 out of 80 points. The score rounds to 88 (grade B), and the error
+still fails the default severity gate.
 
-Calibration against four real inputs:
-
-| Input | Tools | Result |
-|---|---|---|
-| Clean fixture | 2 | A · 100 |
-| Official `fetch` + `git` + `time` servers | 18 | B · 87 |
-| Hard collision + unpinned package + plaintext token | 4 | C · 79 |
-| Deliberately broken fixture | 7 | F · 36 |
-
-Repeated findings are collapsed: 12 tools missing parameter descriptions print
-as one line naming all twelve, and info findings are summarised one line per
-rule. A report nobody can read is a report nobody acts on.
+Text reports group repeated risks and summarise info findings by rule.
+Use `--format json` for individual findings. Check `analysis_complete`
+alongside the score to distinguish provisional results.
 
 ## Design principles
 
 - **Zero runtime dependencies.** A diagnostic that breaks because a transitive
   dep broke is worse than no diagnostic.
-- **Stable rule IDs.** `AGT201` never changes meaning. Suppressions and CI
-  thresholds keep working across releases.
+- **Stable rule IDs.** A rule keeps its meaning across releases. Review the
+  migration notes for changes to individual finding fingerprints.
 - **Every finding has a fix.** A rule that only says "this is bad" trains people
   to ignore the output.
 - **Codex configs are read the way Codex reads them.** `env_vars` names are
@@ -630,10 +608,9 @@ rule. A report nobody can read is a report nobody acts on.
   `startup_timeout_sec` becomes that server's deadline.
 - **Degrade, don't die.** A server that will not start is one finding, not an
   aborted run.
-- **No telemetry, no upload.** The only outbound traffic is the `initialize` /
-  `tools/list` exchange with the remote MCP endpoints *your own config declares*;
-  nothing is sent anywhere else. It does *start* the servers you configured, and
-  those can do whatever they were written to do — `--no-spawn` skips that entirely.
+- **No telemetry.** A live audit contacts the configured MCP endpoints and
+  starts local servers, which may make their own network requests. `scan --url`
+  contacts the specified endpoint. Use `audit --no-spawn` for offline config checks.
 - **Heuristics are labelled as heuristics.** `info` means "a human should
   decide". The score is a conversation starter, not a certification.
 

@@ -1,23 +1,64 @@
 # What an MCP tool manifest costs in tokens
 
-**Short answer:** every MCP client sends the full tool manifest on every request.
-`agentcheckup` estimates that cost from your actual tool definitions, so you can
-see what your agent pays before the user says anything.
+`agentcheckup` estimates the size of the tool definitions it could read, including
+names, descriptions and parameter schemas. Clients may cache, transform or select
+tools. The estimate is useful for comparing configurations, not predicting a bill.
+
+## Check the two bundled mock servers (0.12.0)
+
+From the repository root with this source checkout installed, run the following
+example. `--no-discover` keeps local client configurations out of the audit.
+The command starts only the two sample processes in the specified fixture.
 
 ```console
-$ agentcheckup
-agentcheckup 0.8.1  |  3 server(s)  |  18 tool(s)  |  ~3,336 tokens per request
+$ agentcheckup audit --no-discover --config tests/fixtures/ci_config.json --token-breakdown --max-manifest-tokens 450 --fail-on never
+agentcheckup 0.12.0  |  2 server(s)  |  4 tool(s)  |  ~442 manifest tokens
+...
+manifest budget: within_budget (limit 450 tokens)
+manifest tokens by server (estimated from observed tools):
+    'files': ~228 tokens, 2 tool(s) [complete]
+    'git': ~215 tokens, 2 tool(s) [complete]
+    Each estimate is rounded separately. The total uses one combined list.
 ```
 
-## Why it matters
+The total combines the tools of all deduplicated server instances selected for
+this audit. Different clients may see different subsets. Each row is estimated
+as a separate JSON list, so delimiters and rounding can make the sum differ by
+a few tokens. The budget always uses the combined list.
 
-A tool definition is not free context. Each one carries a name, a description, and
-a JSON Schema for its parameters — and all of it is re-sent on every turn.
+## Reading the breakdown
 
-The three official servers (`mcp-server-fetch`, `-git`, `-time`) expose 18 tools
-between them and estimate at roughly **3,300 tokens per request**. A dozen servers
-with verbose schemas gets expensive fast, and it is the kind of cost that never
-appears on an invoice, so it never gets budgeted for.
+`--token-breakdown` uses the same tool lists as the conflict checks. It never
+adds probes. Rows are sorted by decreasing estimated tokens, then server key.
+Text shows up to ten rows. Use `--verbose` to show all. JSON `token_breakdown`
+and SARIF `runs[0].properties.tokenBreakdown` contain all rows.
+
+| Status | Meaning | Tool count and estimate |
+| --- | --- | --- |
+| `complete` | The server returned a full list | Zero for a verified empty list |
+| `partial` | Listing stopped early | Only observed definitions count |
+| `unverified` | Listing failed or was skipped | Both values are `null` |
+
+With `--no-spawn`, all rows are unverified. The numerical `estimated_tokens`
+field counts observed definitions only. A zero by itself cannot establish
+that all servers were inspected.
+
+## Set a CI limit
+
+`--max-manifest-tokens N` accepts a non-negative integer. JSON `manifest_budget`
+and SARIF `runs[0].properties.manifestBudget` contain `limit`, `estimated_tokens`
+and `status`. With all lists available, an estimate at or below N is
+`within_budget`. A larger estimate is `exceeded`. An invalid configuration,
+unverified server or partial list takes precedence and yields `incomplete`.
+
+Both `exceeded` and `incomplete` produce exit 1, even with a baseline or
+`--fail-on never`. The example uses the latter to ignore the deliberately
+duplicated tool name when choosing the exit code. Change 450 to 441 to trigger
+a budget failure. The budget does not change the score or add findings.
+
+An invalid limit or combining a limit with `--dry-run` or `--no-spawn` produces
+exit 2 before any probes. Limiting soft conflict comparisons does not discard
+definitions. Use `--require-complete` as well to require full conflict analysis.
 
 ## How the estimate is produced
 
@@ -32,20 +73,10 @@ everything else        max(1, round(characters / 4))
 
 The `max(1, ...)` keeps a string of one or two non-CJK characters from rounding to
 zero. The manifest is serialised as compact JSON and the rule is applied to the
-result. JSON punctuation is denser than prose, so this runs slightly conservative.
+result. An empty list contributes zero tokens.
 
-## What the number is not
-
-- **Not a billed figure.** It is an estimate from your schemas, not a tokenizer
-  count and not an invoice.
-- **Not necessarily every request.** Some clients cache the manifest, compress it,
-  or send a subset. Whether the manifest is re-sent, and how, is a client decision.
-- **Not comparable across models.** Different tokenizers give different counts for
-  the same text; the 4-characters-per-token average holds for English prose in the
-  cl100k/o200k families, not universally.
-
-Use it to compare two configurations, or to notice that one server's schemas cost
-more than the other five combined. Do not quote it as an exact bill.
+Different model tokenizers give different counts for the same text. Compare
+changes using the same client scope and the same estimation method.
 
 ## Where the cost comes from
 

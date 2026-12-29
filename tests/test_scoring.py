@@ -104,12 +104,13 @@ def test_a_few_findings_stay_individual():
 
 
 def test_info_findings_are_summarised_not_listed():
-    tools = [tool(f"op_{i}") for i in range(6)]
+    tools = [tool(f"op_{i}", described_params=False) for i in range(12)]
     report = lint_tools(tools)
     text = render_text(report)
-    if report.counts()["info"]:
-        assert "NUDGES" in text
-        assert "no score impact" in text
+    assert report.counts()["info"] >= 10
+    assert "NUDGES" in text
+    assert "penalty capped at 10 before scaling" in text
+    assert "no score impact" not in text
 
 
 def test_clean_manifest_says_ship_it():

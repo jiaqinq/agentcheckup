@@ -9,6 +9,24 @@ new ids, and removing a rule is a breaking change.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-29
+
+### Added
+
+- `audit --token-breakdown` reports estimated manifest size and tool count for
+  each deduplicated server instance. Text shows the top ten by default, while
+  verbose text, JSON and SARIF include every instance.
+- `audit --max-manifest-tokens N` checks the combined estimate against an
+  inclusive limit. Incomplete configs or tool lists fail the check. Conflict
+  scoring limits alone do not affect the manifest estimate.
+
+### Fixed
+
+- Manifest estimates now describe observed definitions. Empty lists contribute
+  zero tokens, and text labels missing or partial coverage explicitly.
+- The text report describes the capped penalty for informational findings.
+  The scoring formula and baseline fingerprints are unchanged.
+
 ## [0.11.0] - 2026-12-24
 
 0.10.1 and 0.10.2 were intermediate development versions that were never

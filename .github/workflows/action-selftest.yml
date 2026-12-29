@@ -51,7 +51,7 @@ jobs:
         # accepts: GitHub either parses it or fails the job. Restricted to pushes
         # on main because pull requests from forks have no write token.
         if: github.event_name == 'push'
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: agentcheckup.sarif
           category: agentcheckup

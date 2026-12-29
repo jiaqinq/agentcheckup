@@ -150,6 +150,20 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     audit.add_argument(
+        "--token-breakdown",
+        action="store_true",
+        help="Rank servers by estimated manifest tokens. Use --verbose to show all rows.",
+    )
+    audit.add_argument(
+        "--max-manifest-tokens",
+        type=_non_negative_int,
+        metavar="N",
+        help=(
+            "Fail (exit 1) if the combined manifest estimate exceeds N or a config or "
+            "tool list is incomplete. Requires probing, even with --fail-on never."
+        ),
+    )
+    audit.add_argument(
         "--max-soft-pairs",
         dest="max_soft_pairs",
         type=_non_negative_int,
@@ -648,12 +662,22 @@ def _run_audit(args: argparse.Namespace) -> int:
         configs_failed=configs_failed,
         config_diagnostics=diagnostics,
         scope_declarations=kept,
+        token_breakdown=args.token_breakdown,
+        max_manifest_tokens=args.max_manifest_tokens,
     )
     report = _apply_baseline(report, args)
     if report is None:
         return EXIT_USAGE
     _emit(report, args)
     code = _exit_code(report, args.fail_on, args.min_score)
+    if report.manifest_budget_status in ("incomplete", "exceeded"):
+        reason = (
+            "incomplete configuration or tool lists"
+            if not report.manifest_complete
+            else f"estimated {report.tokens} tokens exceeds limit {report.max_manifest_tokens}"
+        )
+        print(f"agentcheckup: --max-manifest-tokens: {reason}.", file=sys.stderr)
+        code = EXIT_FINDINGS
     if getattr(args, "require_complete", False) and _is_incomplete_for_strict(report):
         print(
             "agentcheckup: --require-complete: analysis is incomplete (a config "
@@ -694,6 +718,11 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = _build_parser()
     args = parser.parse_args(argv)
+
+    if args.command == "audit" and args.max_manifest_tokens is not None and (
+        args.no_spawn or args.dry_run
+    ):
+        parser.error("--max-manifest-tokens cannot be combined with --no-spawn or --dry-run")
 
     if (
         args.command == "audit"
